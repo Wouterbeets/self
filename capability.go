@@ -37,8 +37,13 @@ type decl struct {
 	// Stdin hands a command the caller's stdin, and its log on fd 3.
 	Stdin bool `json:"stdin,omitempty"`
 	// Brief asks for this view to be read on arrival; see briefSections.
-	Brief *briefSpec `json:"brief,omitempty"`
+	Brief    *briefSpec `json:"brief,omitempty"`
+	Resident string     `json:"resident,omitempty"`
 }
+
+var residentProtocols = []string{"jsonl", "shm", "inproc"}
+
+func validResident(p string) bool { return p == "" || slices.Contains(residentProtocols, p) }
 
 // atomicAttempts bounds reruns of an atomic command under contention.
 const atomicAttempts = 8
@@ -124,7 +129,7 @@ func (st *state) apply(events []Event) {
 		case "command.declared", "view.declared":
 			typ := strings.TrimSuffix(e.Name, ".declared")
 			var d decl
-			if json.Unmarshal(e.Payload, &d) != nil || !validCapability(typ, d.Name) {
+			if json.Unmarshal(e.Payload, &d) != nil || !validCapability(typ, d.Name) || !validResident(d.Resident) || (typ == kindView && d.Resident != "") {
 				continue
 			}
 			c := live(typ, d.Name)
@@ -416,6 +421,9 @@ func runCommandOnce(home string, st *state, name string, args []string, via, by 
 		return nil, err
 	}
 	c := st.cap(kindCommand, name)
+	if c.Decl.Resident != "" {
+		return nil, fmt.Errorf("command %q is resident (%s): the caller that needs it starts %s and keeps it running, so self does not run it", name, c.Decl.Resident, linkPath(home, kindCommand, name))
+	}
 	events := consumed(st.Events, c.Receipt.Consumes)
 	stderr, shown := io.Writer(os.Stderr), io.Discard
 	if len(diag) > 0 && diag[0] != nil {

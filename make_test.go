@@ -95,6 +95,8 @@ func TestMakeForgivesAndExplains(t *testing.T) {
 		{"echo x\n", []string{"command", "nosummary"}, "what nosummary is for"},
 		{"  \n", []string{"command", "empty", "nothing"}, "no script arrived"},
 		{"echo x\n", []string{"command", "c", "--brief", "y"}, "--brief is for views"},
+		{"echo x\n", []string{"view", "v", "--resident", "jsonl", "y"}, "--resident is for commands"},
+		{"echo x\n", []string{"command", "c", "--resident", "grpc", "y"}, "speaks one of jsonl, shm, inproc"},
 	} {
 		err := cmdMake(h, tc.args, strings.NewReader(tc.script), &bytes.Buffer{})
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -143,5 +145,29 @@ func TestCallerIsTheHarnessWhenItSaysSo(t *testing.T) {
 	t.Setenv("SELF_CALLER", "named on purpose")
 	if callerClaim() != "named on purpose" {
 		t.Fatalf("caller = %q", callerClaim())
+	}
+}
+
+func TestResidentCommandIsLeftToItsCaller(t *testing.T) {
+	h := home(t)
+	made(t, h, "#!/bin/sh\nwhile read -r line; do echo '{\"u\":1}'; done\n", "command", "ctrl", "--resident", "shm", "balance the pole")
+	c := replayed(t, h).cap(kindCommand, "ctrl")
+	if c == nil || c.Pending() || c.Decl.Resident != "shm" {
+		t.Fatalf("make did not declare a resident command: %+v", c)
+	}
+	before := len(replayed(t, h).Events)
+	err := dispatch(h, "run", []string{"ctrl"}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "resident (shm)") || !strings.Contains(err.Error(), linkPath(h, kindCommand, "ctrl")) {
+		t.Fatalf("self run should refuse a resident command and name its file: %v", err)
+	}
+	if len(replayed(t, h).Events) != before {
+		t.Fatal("a refused resident run wrote to the log")
+	}
+	if _, err := os.Stat(linkPath(h, kindCommand, "ctrl")); err != nil {
+		t.Fatalf("a resident command's file is not where its caller looks: %v", err)
+	}
+	heard(t, h, `{"name":"command.declared","payload":{"name":"odd","description":"x","resident":"grpc"}}`)
+	if replayed(t, h).cap(kindCommand, "odd") != nil {
+		t.Fatal("a declaration naming an unknown resident protocol was accepted")
 	}
 }
