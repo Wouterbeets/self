@@ -17,7 +17,7 @@ func cmdMake(home string, args []string, script io.Reader, out io.Writer) error 
 		}
 		return nil
 	}
-	const usage = "usage: self make command|view <name> <summary…> [--consumes a.b,c.d] [--brief] < script — bare `self make` shows worked examples"
+	const usage = "usage: self make command|view <name> <summary…> [--consumes a.b,c.d] [--brief] [--resident jsonl|shm|inproc] < script — bare `self make` shows worked examples"
 	if len(args) < 2 || (args[0] != kindCommand && args[0] != kindView) {
 		return errors.New(usage)
 	}
@@ -33,6 +33,18 @@ func cmdMake(home string, args []string, script io.Reader, out io.Writer) error 
 			d.Brief = &briefSpec{}
 		case rest[0] == "--brief":
 			return fmt.Errorf("--brief is for views: a view is what `self` can print on arrival")
+		case (rest[0] == "--resident" && len(rest) > 1) || strings.HasPrefix(rest[0], "--resident="):
+			if typ != kindCommand {
+				return fmt.Errorf("--resident is for commands: a caller keeps a command running and talks to it")
+			}
+			if p, ok := strings.CutPrefix(rest[0], "--resident="); ok {
+				d.Resident = p
+			} else {
+				d.Resident, rest = rest[1], rest[1:]
+			}
+			if d.Resident == "" || !validResident(d.Resident) {
+				return fmt.Errorf("--resident %q: a resident command speaks one of %s", d.Resident, strings.Join(residentProtocols, ", "))
+			}
 		case rest[0] == "--consumes" && len(rest) > 1:
 			for _, c := range strings.Split(rest[1], ",") {
 				if c = strings.TrimSpace(c); c != "" {
