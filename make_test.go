@@ -95,8 +95,13 @@ func TestMakeForgivesAndExplains(t *testing.T) {
 		{"echo x\n", []string{"command", "nosummary"}, "what nosummary is for"},
 		{"  \n", []string{"command", "empty", "nothing"}, "no script arrived"},
 		{"echo x\n", []string{"command", "c", "--brief", "y"}, "--brief is for views"},
+		{"echo x\n", []string{"view", "v", "--stdin", "y"}, "--stdin is for commands"},
+		{"echo x\n", []string{"view", "v", "--atomic", "y"}, "--atomic is for commands"},
 		{"echo x\n", []string{"view", "v", "--resident", "jsonl", "y"}, "--resident is for commands"},
-		{"echo x\n", []string{"command", "c", "--resident", "grpc", "y"}, "speaks one of jsonl, shm, inproc"},
+		{"echo x\n", []string{"command", "c", "--resident", "bad proto", "y"}, "lowercase name"},
+		{"echo x\n", []string{"command", "c", "y", "--resident"}, "needs a protocol name"},
+		{"echo x\n", []string{"command", "c", "y", "--consumes"}, "needs a comma-separated"},
+		{"echo x\n", []string{"command", "c", "--bogus", "y"}, "unknown flag"},
 	} {
 		err := cmdMake(h, tc.args, strings.NewReader(tc.script), &bytes.Buffer{})
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -150,13 +155,20 @@ func TestCallerIsTheHarnessWhenItSaysSo(t *testing.T) {
 
 func TestResidentCommandIsLeftToItsCaller(t *testing.T) {
 	h := home(t)
-	made(t, h, "#!/bin/sh\nwhile read -r line; do echo '{\"u\":1}'; done\n", "command", "ctrl", "--resident", "shm", "balance the pole")
+	out := made(t, h, "#!/bin/sh\nwhile read -r line; do echo '{\"u\":1}'; done\n", "command", "ctrl", "--resident", "shm", "--stdin", "balance the pole")
+	if strings.Contains(out, "self run ctrl") || !strings.Contains(out, "resident shm") {
+		t.Fatalf("make for a resident command should not tell you to self run it: %q", out)
+	}
 	c := replayed(t, h).cap(kindCommand, "ctrl")
-	if c == nil || c.Pending() || c.Decl.Resident != "shm" {
+	if c == nil || c.Pending() || c.Decl.Resident != "shm" || !c.Decl.Stdin {
 		t.Fatalf("make did not declare a resident command: %+v", c)
 	}
+	page, err := briefOne(replayed(t, h), "ctrl")
+	if err != nil || !strings.Contains(page, "resident: shm") {
+		t.Fatalf("brief did not show resident protocol: %q %v", page, err)
+	}
 	before := len(replayed(t, h).Events)
-	err := dispatch(h, "run", []string{"ctrl"}, &bytes.Buffer{})
+	err = dispatch(h, "run", []string{"ctrl"}, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "resident (shm)") || !strings.Contains(err.Error(), linkPath(h, kindCommand, "ctrl")) {
 		t.Fatalf("self run should refuse a resident command and name its file: %v", err)
 	}
@@ -166,8 +178,12 @@ func TestResidentCommandIsLeftToItsCaller(t *testing.T) {
 	if _, err := os.Stat(linkPath(h, kindCommand, "ctrl")); err != nil {
 		t.Fatalf("a resident command's file is not where its caller looks: %v", err)
 	}
-	heard(t, h, `{"name":"command.declared","payload":{"name":"odd","description":"x","resident":"grpc"}}`)
+	heard(t, h, `{"name":"command.declared","payload":{"name":"odd","description":"x","resident":"bad proto"}}`)
 	if replayed(t, h).cap(kindCommand, "odd") != nil {
-		t.Fatal("a declaration naming an unknown resident protocol was accepted")
+		t.Fatal("a declaration naming an invalid resident protocol was accepted")
+	}
+	heard(t, h, `{"name":"command.declared","payload":{"name":"custom","description":"x","resident":"unix"}}`)
+	if c := replayed(t, h).cap(kindCommand, "custom"); c == nil || c.Decl.Resident != "unix" {
+		t.Fatalf("self should accept any lowercase resident protocol token: %+v", c)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -41,9 +42,9 @@ type decl struct {
 	Resident string     `json:"resident,omitempty"`
 }
 
-var residentProtocols = []string{"jsonl", "shm", "inproc"}
+var residentProtocol = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,31}$`)
 
-func validResident(p string) bool { return p == "" || slices.Contains(residentProtocols, p) }
+func validResident(p string) bool { return p == "" || residentProtocol.MatchString(p) }
 
 // atomicAttempts bounds reruns of an atomic command under contention.
 const atomicAttempts = 8
@@ -398,7 +399,7 @@ func feed(w io.WriteCloser, events []Event) {
 
 func runCommand(home string, st *state, name string, args []string, via, by string, diag ...io.Writer) ([]Event, error) {
 	var input []byte
-	if c := st.cap(kindCommand, name); c != nil && c.Decl.Stdin {
+	if c := st.cap(kindCommand, name); c != nil && c.Decl.Stdin && c.Decl.Resident == "" {
 		var err error
 		if input, err = io.ReadAll(os.Stdin); err != nil {
 			return nil, err

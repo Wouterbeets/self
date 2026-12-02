@@ -356,6 +356,9 @@ func briefOne(st *state, selector string) (string, error) {
 			b.WriteString("\n")
 		}
 		fmt.Fprintf(&b, "# %s\n\n%s\n", c.key(), strings.TrimSpace(c.Decl.Description))
+		if c.Decl.Resident != "" {
+			fmt.Fprintf(&b, "\nresident: %s\n", c.Decl.Resident)
+		}
 		if c.Type == kindView || len(c.Decl.Consumes) > 0 {
 			consumes := strings.Join(c.Decl.Consumes, ", ")
 			if consumes == "" {

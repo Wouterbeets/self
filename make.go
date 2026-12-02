@@ -10,6 +10,14 @@ import (
 	"strings"
 )
 
+func addConsumes(dst *[]string, raw string) {
+	for _, c := range strings.Split(raw, ",") {
+		if c = strings.TrimSpace(c); c != "" {
+			*dst = append(*dst, c)
+		}
+	}
+}
+
 func cmdMake(home string, args []string, script io.Reader, out io.Writer) error {
 	if len(args) == 0 {
 		if _, err := io.WriteString(out, protocolLayer("make")+"\n"); err != nil {
@@ -17,7 +25,7 @@ func cmdMake(home string, args []string, script io.Reader, out io.Writer) error 
 		}
 		return nil
 	}
-	const usage = "usage: self make command|view <name> <summary…> [--consumes a.b,c.d] [--brief] [--resident jsonl|shm|inproc] < script — bare `self make` shows worked examples"
+	const usage = "usage: self make command|view <name> <summary…> [--consumes a.b,c.d] [--brief] [--stdin] [--atomic] [--resident <protocol>] < script — bare `self make` shows worked examples"
 	if len(args) < 2 || (args[0] != kindCommand && args[0] != kindView) {
 		return errors.New(usage)
 	}
@@ -27,35 +35,58 @@ func cmdMake(home string, args []string, script io.Reader, out io.Writer) error 
 	}
 	d := decl{Name: name}
 	var words []string
+	endFlags := false
 	for rest := args[2:]; len(rest) > 0; rest = rest[1:] {
+		arg := rest[0]
+		if endFlags {
+			words = append(words, arg)
+			continue
+		}
 		switch {
-		case rest[0] == "--brief" && typ == kindView:
+		case arg == "--":
+			endFlags = true
+		case arg == "--brief":
+			if typ != kindView {
+				return fmt.Errorf("--brief is for views: a view is what `self` can print on arrival")
+			}
 			d.Brief = &briefSpec{}
-		case rest[0] == "--brief":
-			return fmt.Errorf("--brief is for views: a view is what `self` can print on arrival")
-		case (rest[0] == "--resident" && len(rest) > 1) || strings.HasPrefix(rest[0], "--resident="):
+		case arg == "--stdin":
+			if typ != kindCommand {
+				return fmt.Errorf("--stdin is for commands: a view already reads events on stdin")
+			}
+			d.Stdin = true
+		case arg == "--atomic":
+			if typ != kindCommand {
+				return fmt.Errorf("--atomic is for commands: a view never appends")
+			}
+			d.Atomic = true
+		case arg == "--resident" || strings.HasPrefix(arg, "--resident="):
 			if typ != kindCommand {
 				return fmt.Errorf("--resident is for commands: a caller keeps a command running and talks to it")
 			}
-			if p, ok := strings.CutPrefix(rest[0], "--resident="); ok {
+			if p, ok := strings.CutPrefix(arg, "--resident="); ok {
 				d.Resident = p
-			} else {
+			} else if len(rest) > 1 {
 				d.Resident, rest = rest[1], rest[1:]
+			} else {
+				return fmt.Errorf("--resident needs a protocol name, like jsonl or shm")
 			}
 			if d.Resident == "" || !validResident(d.Resident) {
-				return fmt.Errorf("--resident %q: a resident command speaks one of %s", d.Resident, strings.Join(residentProtocols, ", "))
+				return fmt.Errorf("--resident %q: protocol must be a lowercase name like jsonl or shm", d.Resident)
 			}
-		case rest[0] == "--consumes" && len(rest) > 1:
-			for _, c := range strings.Split(rest[1], ",") {
-				if c = strings.TrimSpace(c); c != "" {
-					d.Consumes = append(d.Consumes, c)
-				}
+		case arg == "--consumes" || strings.HasPrefix(arg, "--consumes="):
+			if raw, ok := strings.CutPrefix(arg, "--consumes="); ok {
+				addConsumes(&d.Consumes, raw)
+			} else if len(rest) > 1 {
+				addConsumes(&d.Consumes, rest[1])
+				rest = rest[1:]
+			} else {
+				return fmt.Errorf("--consumes needs a comma-separated list of event names")
 			}
-			rest = rest[1:]
-		case strings.HasPrefix(rest[0], "--consumes="):
-			d.Consumes = append(d.Consumes, strings.Split(strings.TrimPrefix(rest[0], "--consumes="), ",")...)
+		case strings.HasPrefix(arg, "--"):
+			return fmt.Errorf("unknown flag %q\n%s", arg, usage)
 		default:
-			words = append(words, rest[0])
+			words = append(words, arg)
 		}
 	}
 	d.Summary = strings.Join(words, " ")
@@ -89,6 +120,12 @@ func cmdMake(home string, args []string, script io.Reader, out io.Writer) error 
 	e.Via, e.By = doorCLI, by
 	if err := ingest(home, []Event{e}, []authored{{Type: typ, Name: name, Script: string(body)}}, nil, by, io.Discard); err != nil {
 		return fmt.Errorf("make %s/%s: %w", typ, name, err)
+	}
+	if d.Resident != "" {
+		if _, err := fmt.Fprintf(out, "made %s/%s (resident %s) — a caller starts %s and keeps it running. Every later session finds it in the brief.\n", typ, name, d.Resident, linkPath(home, typ, name)); err != nil {
+			return fmt.Errorf("report what was made: %w", err)
+		}
+		return nil
 	}
 	verb := map[string]string{kindCommand: "run", kindView: "view"}[typ]
 	if _, err := fmt.Fprintf(out, "made %s/%s — try it now: `self %s %s`. Every later session finds it in the brief.\n", typ, name, verb, name); err != nil {

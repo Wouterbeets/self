@@ -336,17 +336,15 @@ func cmdGiveOut(home, selector, dir string, out io.Writer) error {
 
 	var record bytes.Buffer
 	var wireRecord []json.RawMessage
-	enc := json.NewEncoder(&record)
 	for _, e := range selected {
 		e.Name = lineageName(e.Name)
-		if err := enc.Encode(e); err != nil {
+		b, err := json.Marshal(e)
+		if err != nil {
 			return fmt.Errorf("encode record event: %w", err)
 		}
+		record.Write(b)
+		record.WriteByte('\n')
 		if dir == "-" {
-			b, err := json.Marshal(e)
-			if err != nil {
-				return fmt.Errorf("marshal wire event: %w", err)
-			}
 			wireRecord = append(wireRecord, b)
 		}
 	}

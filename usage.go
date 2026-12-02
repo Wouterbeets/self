@@ -66,7 +66,7 @@ func untouched(st *state, last map[string]time.Time) []string {
 	}
 	var names []string
 	for _, c := range st.list(kindCommand) {
-		if c.Receipt == nil || time.Since(c.RcptAt) < untouchedAfter {
+		if c.Receipt == nil || c.Decl.Resident != "" || time.Since(c.RcptAt) < untouchedAfter {
 			continue
 		}
 		if at := last[c.Type+"."+c.Name]; time.Since(at) >= untouchedAfter {

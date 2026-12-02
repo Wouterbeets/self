@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -24,7 +25,7 @@ func protocolLayer(name string) string {
 	return strings.TrimSpace(body)
 }
 
-// errRefused is distinct so the loop can continue after a refusal.
+// errRefused marks a batch in which one or more authored scripts were refused.
 var errRefused = errors.New("authored script(s) refused")
 
 const defaultAsk = `No specific ask. Orient from this instance, explore its views, and act only if something warrants durable action. Silence is valid.`
@@ -186,41 +187,47 @@ func ingestLocked(home string, key []byte, evs []Event, scripts []authored, pros
 		return err
 	}
 
-	events, err := readEvents(home)
-	if err != nil {
-		return err
-	}
-	st := replay(events, key)
-	warnDroppedDeclarations(st, evs)
-
-	var installed, refused []string
-	for _, a := range scripts {
-		r, installErr := install(st, a, by)
-		name, result := "script.installed", any(r)
-		if installErr != nil {
-			name = "script.rejected"
-			result = rejection{Type: a.Type, Name: a.Name, Reason: installErr.Error(), Excerpt: trunc(a.Script, excerptCap)}
-		}
-		payload, _ := json.Marshal(result)
-		e := newEvent(name, payload)
-		e.Via = doorKernel
-		batch := []Event{e}
-		if err := appendLocked(home, batch); err != nil {
+	var st *state
+	var installed, refused, retired []string
+	needsState := len(scripts) > 0 || slices.ContainsFunc(evs, func(e Event) bool {
+		return e.Name == "command.declared" || e.Name == "view.declared" || e.Name == "capability.retired"
+	})
+	if needsState {
+		events, err := readEvents(home)
+		if err != nil {
 			return err
 		}
-		st.apply(batch)
-		if installErr != nil {
-			refused = append(refused, fmt.Sprintf("%s/%s: %s", a.Type, a.Name, installErr))
-			continue
-		}
-		c := st.cap(r.Type, r.Name)
-		if _, err := materialize(home, st, r.Type, r.Name); err != nil {
-			fmt.Fprintf(os.Stderr, "self: installed %s but could not write cap/: %s (a later run re-derives it)\n", c.key(), err)
-		}
-		installed = append(installed, c.key())
-	}
+		st = replay(events, key)
+		warnDroppedDeclarations(st, evs)
 
-	retired := applyRetirements(home, st, evs)
+		for _, a := range scripts {
+			r, installErr := install(st, a, by)
+			name, result := "script.installed", any(r)
+			if installErr != nil {
+				name = "script.rejected"
+				result = rejection{Type: a.Type, Name: a.Name, Reason: installErr.Error(), Excerpt: trunc(a.Script, excerptCap)}
+			}
+			payload, _ := json.Marshal(result)
+			e := newEvent(name, payload)
+			e.Via = doorKernel
+			batch := []Event{e}
+			if err := appendLocked(home, batch); err != nil {
+				return err
+			}
+			st.apply(batch)
+			if installErr != nil {
+				refused = append(refused, fmt.Sprintf("%s/%s: %s", a.Type, a.Name, installErr))
+				continue
+			}
+			c := st.cap(r.Type, r.Name)
+			if _, err := materialize(home, st, r.Type, r.Name); err != nil {
+				fmt.Fprintf(os.Stderr, "self: installed %s but could not write cap/: %s (a later run re-derives it)\n", c.key(), err)
+			}
+			installed = append(installed, c.key())
+		}
+
+		retired = applyRetirements(home, st, evs)
+	}
 
 	if len(evs) > 0 {
 		fmt.Fprintf(out, "heard %d event(s): seq %d-%d\n", len(evs), evs[0].Seq, evs[len(evs)-1].Seq)
@@ -242,12 +249,14 @@ func ingestLocked(home string, key []byte, evs []Event, scripts []authored, pros
 		}
 		fmt.Fprintf(os.Stderr, "self: a line is an event only with a dotted lowercase name AND a payload key (see self help)\n")
 	}
-	if p := st.pending(); len(p) > 0 {
-		names := make([]string, 0, len(p))
-		for _, c := range p {
-			names = append(names, c.key())
+	if st != nil {
+		if p := st.pending(); len(p) > 0 {
+			names := make([]string, 0, len(p))
+			for _, c := range p {
+				names = append(names, c.key())
+			}
+			fmt.Fprintf(out, "pending: %s\n", strings.Join(names, ", "))
 		}
-		fmt.Fprintf(out, "pending: %s\n", strings.Join(names, ", "))
 	}
 	if len(refused) > 0 {
 		return fmt.Errorf("%d %w", len(refused), errRefused)
@@ -265,7 +274,14 @@ func warnDroppedDeclarations(st *state, evs []Event) {
 		if json.Unmarshal(e.Payload, &d) == nil && st.cap(typ, d.Name) != nil {
 			continue
 		}
-		fmt.Fprintf(os.Stderr, "self: %s at seq %d declares no usable name — it is in the log but names no capability, so any script for it will be refused as undeclared\n", e.Name, e.Seq)
+		switch {
+		case typ == kindView && d.Resident != "":
+			fmt.Fprintf(os.Stderr, "self: %s at seq %d declared resident %q on a view — views cannot be resident, so it was ignored\n", e.Name, e.Seq, d.Resident)
+		case d.Resident != "" && !validResident(d.Resident):
+			fmt.Fprintf(os.Stderr, "self: %s at seq %d has unusable resident protocol %q — it was ignored\n", e.Name, e.Seq, d.Resident)
+		default:
+			fmt.Fprintf(os.Stderr, "self: %s at seq %d declares no usable name — it is in the log but names no capability, so any script for it will be refused as undeclared\n", e.Name, e.Seq)
+		}
 	}
 }
 

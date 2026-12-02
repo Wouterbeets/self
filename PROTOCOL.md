@@ -181,7 +181,7 @@ declaration and the script travel as one batch, exactly as they would through
 `self hear`. Run bare, it prints this layer:
 
 <!-- prompt:make:begin -->
-`self make command|view <name> <summary…> [--consumes a.b,c.d] [--brief] [--resident jsonl|shm|inproc] < script`
+`self make command|view <name> <summary…> [--consumes a.b,c.d] [--brief] [--stdin] [--atomic] [--resident <protocol>] < script`
 
 A command does something. It is any executable, in whatever this machine has, and what it prints is shown to whoever ran it:
 
@@ -331,12 +331,11 @@ acts in the caller's world, so it keeps the caller's whole environment.
   command, as it is printed. A line that opens with `{` and is not an event
   fails the run, since it was meant as one. Exit non-zero and nothing is
   appended.
-- **resident command**: a command declared with `"resident": "jsonl"`,
-  `"shm"` or `"inproc"` is run by a caller that keeps it alive, not by
-  `self run`, which refuses it and names its file. The caller starts
-  `cap/command/<name>/run` with `SELF_HOME` set and owns the process; the
-  protocol says how they talk: `jsonl` one JSON line in and one out over a
-  pipe, `shm` fixed records in shared memory, `inproc` a loaded shared object.
+- **resident command**: a command declared with `"resident": "<protocol>"`
+  (a lowercase name such as `"jsonl"` or `"shm"`) is run by a caller that
+  keeps it alive, not by `self run`, which refuses it and names its file. The
+  caller starts `cap/command/<name>/run` with `SELF_HOME` set and owns the
+  process and the protocol between them.
   The script is still the reviewable spec: one that builds native code keeps
   its build in a cache of its own, outside `cap/blob`.
 - **view**: a pure function of its events. argv after `self view <name>`; stdin

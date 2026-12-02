@@ -85,22 +85,47 @@ func defaultHome() string {
 func logPath(home string) string { return filepath.Join(home, "events.jsonl") }
 
 func readEvents(home string) ([]Event, error) {
+	events, _, err := readEventsOffset(home)
+	return events, err
+}
+
+func readEventsOffset(home string) ([]Event, int64, error) {
 	data, err := os.ReadFile(logPath(home))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil, 0, nil
 		}
-		return nil, err
+		return nil, 0, err
 	}
+	events, err := parseEventBytes(data, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	var offset int64
+	if i := bytes.LastIndexByte(data, '\n'); i >= 0 {
+		offset = int64(i) + 1
+	} else if len(events) > 0 {
+		offset = int64(len(data))
+	}
+	return events, offset, nil
+}
+
+func parseEventBytes(data []byte, lineOffset int) ([]Event, error) {
 	var events []Event
-	for n, line := range strings.SplitAfter(string(data), "\n") {
-		terminated := strings.HasSuffix(line, "\n")
-		line = strings.TrimSpace(line)
-		if line == "" {
+	for n, rest := lineOffset, data; len(rest) > 0; n++ {
+		var line []byte
+		terminated := false
+		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+			line, rest, terminated = rest[:i], rest[i+1:], true
+		} else {
+			line, rest = rest, nil
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
 			continue
 		}
 		var e Event
-		if err := json.Unmarshal([]byte(line), &e); err != nil {
+		if err := json.Unmarshal(line, &e); err != nil {
 			if !terminated {
 				fmt.Fprintf(os.Stderr, "self: ignoring an unterminated, incomplete final line in events.jsonl (%d bytes) — it was never committed\n", len(line))
 				break
@@ -110,6 +135,53 @@ func readEvents(home string) ([]Event, error) {
 		events = append(events, e)
 	}
 	return events, nil
+}
+
+func tailHead(home string) (string, int64, os.FileInfo, error) {
+	f, err := os.Open(logPath(home))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "empty", 0, nil, nil
+		}
+		return "", 0, nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return "empty", 0, info, err
+	}
+	size := info.Size()
+	for window := int64(64 * 1024); ; window *= 4 {
+		window = min(window, size)
+		buf := make([]byte, window)
+		if _, err := f.ReadAt(buf, size-window); err != nil {
+			return "", 0, nil, err
+		}
+		var offset int64
+		if nl := bytes.LastIndexByte(buf, '\n'); nl >= 0 {
+			offset = size - window + int64(nl) + 1
+		}
+		lines := bytes.Split(buf, []byte{'\n'})
+		for i := len(lines) - 1; i >= 0; i-- {
+			line := bytes.TrimSpace(lines[i])
+			if len(line) == 0 {
+				continue
+			}
+			if i == 0 && window < size {
+				break
+			}
+			var e Event
+			if json.Unmarshal(line, &e) == nil && e.ID != "" {
+				if offset == 0 {
+					offset = size
+				}
+				return e.ID, offset, info, nil
+			}
+		}
+		if window >= size {
+			return "empty", offset, info, nil
+		}
+	}
 }
 
 func appendEvents(home string, evs []Event) error {
