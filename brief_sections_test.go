@@ -149,3 +149,72 @@ func TestBareSelfNamesCapabilitiesTersely(t *testing.T) {
 		t.Fatal("`self brief` lost the summaries")
 	}
 }
+
+func TestBriefPrependReplacesOpeningLayers(t *testing.T) {
+	h := home(t)
+	heard(t, h, sectionView(t, "body", &briefSpec{}, "echo BODY-SECTION\n"))
+
+	// Default: binary's core + session layers appear.
+	var def bytes.Buffer
+	if err := dispatch(h, "", nil, &def); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(def.String(), protocolLayer("core")) || !strings.Contains(def.String(), protocolLayer("session")) {
+		t.Fatalf("default bare self missing binary opening:\n%s", def.String())
+	}
+
+	// Custom text replaces core + session in bare self and core in self prompt.
+	custom := "`self make` adds or replaces the tools you have."
+	heard(t, h, line(t, "brief.prepend", map[string]any{"text": custom}))
+	var orient, prompt bytes.Buffer
+	if err := dispatch(h, "", nil, &orient); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(orient.String(), custom+"\n\n# self") || strings.Contains(orient.String(), "person's files") || !strings.Contains(orient.String(), "BODY-SECTION") {
+		t.Fatalf("custom brief.prepend did not replace opening:\n%s", orient.String())
+	}
+	if err := dispatch(h, "prompt", []string{"act"}, &prompt); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(prompt.String(), custom+"\n\n") || strings.Contains(prompt.String(), "person's files") {
+		t.Fatalf("custom brief.prepend did not reach prompt:\n%s", prompt.String())
+	}
+
+	// Empty string omits the opening cleanly with no leading blank line.
+	heard(t, h, line(t, "brief.prepend", map[string]any{"text": ""}))
+	orient.Reset()
+	if err := dispatch(h, "", nil, &orient); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(orient.String(), "# self") || strings.Contains(orient.String(), "person's files") {
+		t.Fatalf("empty brief.prepend did not suppress opening:\n%s", orient.String())
+	}
+
+	// Null restores the binary default.
+	heard(t, h, line(t, "brief.prepend", map[string]any{"text": nil}))
+	orient.Reset()
+	if err := dispatch(h, "", nil, &orient); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(orient.String(), protocolLayer("core")) {
+		t.Fatalf("null brief.prepend did not restore default:\n%s", orient.String())
+	}
+
+	// Imported accounts quarantine brief.prepend under lineage.
+	if got := lineageName("brief.prepend"); got != "lineage.brief.prepend" {
+		t.Fatalf("brief.prepend not quarantined in accounts: got %q", got)
+	}
+}
+
+func TestBriefOnePrintsInstalledScript(t *testing.T) {
+	h := home(t)
+	script := "#!/bin/sh\n# when: always\necho '```ok```'\n"
+	made(t, h, script, "command", "walk", "step forward")
+	page, err := briefOne(replayed(t, h), "command/walk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(page, "\n````\n"+script+"````\n") {
+		t.Fatalf("briefOne did not print installed script with safe fence:\n%s", page)
+	}
+}

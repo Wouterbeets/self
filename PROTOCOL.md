@@ -42,7 +42,9 @@ there, a mind made. `self --help` opens with the core layer too, because a
 careful mind asks an unknown binary what it is before it runs it. `self setup`
 prints what a mind may offer so every session starts with self.
 `self prompt` prepares a mind whose output will be piped into `self hear`.
-Neither mode reads stdin or writes state.
+Neither mode reads stdin or writes state. A `brief.prepend` event with
+`{"text": "..."}` replaces the opening prose printed by bare `self` and
+`self prompt` (an empty string omits it; `{"text": null}` restores the default).
 
 An ask arrives as argv; a mind's answer arrives on stdin at `self hear`. The
 read side never touches stdin, so it cannot block at the head of a pipeline.

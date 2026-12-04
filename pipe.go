@@ -40,11 +40,21 @@ func cmdOrient(home string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	layers := []string{protocolLayer("core"), protocolLayer("session")}
-	if len(st.Events) == 0 {
-		layers = append(layers, protocolLayer("first"))
+	var head string
+	if st.BriefPrepend != nil {
+		head = strings.TrimSpace(*st.BriefPrepend)
+	} else {
+		layers := []string{protocolLayer("core"), protocolLayer("session")}
+		if len(st.Events) == 0 {
+			layers = append(layers, protocolLayer("first"))
+		}
+		head = strings.Join(layers, "\n\n")
 	}
-	_, err = io.WriteString(out, strings.Join(layers, "\n\n")+"\n\n"+orientBrief(home, st)+briefSections(home, st))
+	body := orientBrief(home, st) + briefSections(home, st)
+	if head != "" {
+		body = head + "\n\n" + body
+	}
+	_, err = io.WriteString(out, body)
 	return err
 }
 
@@ -348,13 +358,22 @@ func applyRetirements(home string, st *state, evs []Event) []string {
 }
 
 func situate(home string, st *state, ask string) string {
-	return strings.Join([]string{
-		protocolLayer("core"), protocolLayer("execution"),
-		strings.TrimSpace(brief(home, st) + briefSections(home, st)),
-		"## Intent\n\n" + protocolLayer("intent"),
+	head := protocolLayer("core")
+	if st.BriefPrepend != nil {
+		head = strings.TrimSpace(*st.BriefPrepend)
+	}
+	parts := make([]string, 0, 7)
+	if head != "" {
+		parts = append(parts, head)
+	}
+	parts = append(parts,
+		protocolLayer("execution"),
+		strings.TrimSpace(brief(home, st)+briefSections(home, st)),
+		"## Intent\n\n"+protocolLayer("intent"),
 		strings.TrimSpace(pendingSection(st)),
-		"## The ask\n\n" + strings.TrimSpace(ask),
-	}, "\n\n") + "\n"
+		"## The ask\n\n"+strings.TrimSpace(ask),
+	)
+	return strings.Join(parts, "\n\n") + "\n"
 }
 
 func pendingSection(st *state) string {

@@ -48,6 +48,7 @@ const (
 	evScriptRejected    = "script.rejected"
 	evCapabilityRetired = "capability.retired"
 	evCapabilityKept    = "capability.kept"
+	evBriefPrepend      = "brief.prepend"
 	evLessonLearned     = "lesson.learned"
 	evAccountGiven      = "account.given"
 )

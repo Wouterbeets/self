@@ -308,7 +308,7 @@ func briefOne(st *state, selector string) (string, error) {
 	var pages []string
 	for _, r := range refs {
 		if c := st.byRef[r]; c != nil {
-			pages = append(pages, c.detail())
+			pages = append(pages, c.detail()+c.fencedScript())
 		}
 	}
 	if len(pages) == 0 {
@@ -342,6 +342,31 @@ func (c *capability) detail() string {
 		fmt.Fprintf(&b, "refused at seq %d: %s\n", c.Reject.Seq, oneLine(c.Reject.Reason))
 	}
 	return b.String()
+}
+
+func (c *capability) fencedScript() string {
+	if c.Receipt == nil || c.Receipt.Script == "" {
+		return ""
+	}
+	fence := codeFence(c.Receipt.Script)
+	body := c.Receipt.Script
+	if !strings.HasSuffix(body, "\n") {
+		body += "\n"
+	}
+	return fmt.Sprintf("\n%s\n%s%s\n", fence, body, fence)
+}
+
+func codeFence(s string) string {
+	longest, cur := 0, 0
+	for i := range len(s) {
+		if s[i] == '`' {
+			cur++
+			longest = max(longest, cur)
+		} else {
+			cur = 0
+		}
+	}
+	return strings.Repeat("`", max(3, longest+1))
 }
 
 func capabilityList(st *state, typ kind, counts map[string]int) string {

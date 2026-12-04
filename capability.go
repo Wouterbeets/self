@@ -116,13 +116,14 @@ func (r rejection) ref() ref { return ref{r.Type, r.Name} }
 const excerptCap = 1024
 
 type state struct {
-	Events  []Event
-	Key     []byte
-	Caps    []*capability
-	Reject  []*rejection
-	Intents []*intentItem
-	byRef   map[ref]*capability
-	rejects map[ref]*rejection
+	Events       []Event
+	Key          []byte
+	Caps         []*capability
+	Reject       []*rejection
+	Intents      []*intentItem
+	BriefPrepend *string
+	byRef        map[ref]*capability
+	rejects      map[ref]*rejection
 }
 
 func loadState(home string) (*state, error) {
@@ -147,9 +148,26 @@ var replayers = map[string]func(*state, Event){
 	evScriptInstalled:   (*state).install,
 	evScriptRejected:    (*state).reject,
 	evCapabilityRetired: (*state).retire,
+	evBriefPrepend:      local((*state).setBriefPrepend),
 	evIntentDeclared:    local((*state).declareIntent),
 	evIntentClosed:      local((*state).closeIntent),
 	evIntentKept:        local((*state).keepIntent),
+}
+
+func (st *state) setBriefPrepend(e Event) {
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(e.Payload, &raw) != nil {
+		return
+	}
+	val, ok := raw["text"]
+	if !ok {
+		return
+	}
+	var text *string
+	if json.Unmarshal(val, &text) != nil {
+		return
+	}
+	st.BriefPrepend = text
 }
 
 func (st *state) apply(events []Event) {
