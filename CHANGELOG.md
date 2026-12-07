@@ -2,12 +2,19 @@
 
 ## Unreleased — the same kernel, restructured
 
-No verb, flag, event or message changes. What changed is underneath:
+No verb, flag or event changes. Three diagnostics differ, all on stderr, and
+what changed is otherwise underneath:
 
 - **One script store**: an installed script is the plain file
   `cap/<type>/<name>/run`. The `cap/blob/<sha256>` store and its symlinks are
   gone; a symlink left by an earlier kernel becomes the file on its next use,
   and `self rehydrate` clears the old blob directory.
+- **What reads differently**: the notice for a hand-edited script names the
+  script, not a blob hash, and comes once per capability, not once per shared
+  blob. `self rehydrate` no longer counts blobs among the stale paths it
+  removed. `self watch` no longer warns about an unfinished last line, which
+  for a reader without the lock is usually a write in progress; every other
+  verb still does.
 - **Typed kinds and closed sets**: capability kinds, intent outcomes and the
   `self give` selector are types with every case named, not strings compared
   in place. Kernel payloads are structs, not maps.
