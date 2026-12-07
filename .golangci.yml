@@ -1,0 +1,95 @@
+# Lint rules for code that people and coding agents both write.
+#
+# A style guide is advice; a lint failure is a gate. These rules encode what
+# this codebase holds itself to, so a change that drifts fails here instead of
+# in review. Run: golangci-lint run ./...
+version: "2"
+
+linters:
+  default: none
+  enable:
+    # Correctness: the standard set.
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+
+    # Size and shape. Generated code grows by accretion: one more branch, one
+    # more nested block, one more copy. These stop that at the function.
+    - cyclop
+    - gocognit
+    - funlen
+    - nestif
+    - dupl
+    - maintidx
+
+    # Strict types. A closed set is an enum or a sealed interface, and every
+    # switch over one names every member: adding a member breaks the build
+    # where it is not handled.
+    - exhaustive
+    - gochecksumtype
+    - forcetypeassert
+    - musttag
+    - recvcheck
+    - unconvert
+
+    # Errors are values that say what happened.
+    - errorlint
+    - errname
+    - nilnil
+
+    # No leftovers: unused parameters, named results that hide a return,
+    # shadowed builtins, suppressions without a reason.
+    - unparam
+    - nonamedreturns
+    - nakedret
+    - predeclared
+    - nolintlint
+    - gocritic
+    - usestdlibvars
+
+  settings:
+    cyclop:
+      max-complexity: 12
+    gocognit:
+      min-complexity: 20
+    funlen:
+      lines: 60
+      statements: 40
+    nestif:
+      min-complexity: 5
+    dupl:
+      threshold: 120
+    exhaustive:
+      # A default case does not excuse a missing member.
+      default-signifies-exhaustive: false
+    gochecksumtype:
+      default-signifies-exhaustive: false
+    errcheck:
+      check-type-assertions: true
+      exclude-functions:
+        # Diagnostics and reports: there is nowhere to report their failure.
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        # A read-only handle, or one whose write error was already checked.
+        - (*os.File).Close
+        - (io.Closer).Close
+        - os.Remove
+        - os.RemoveAll
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+  exclusions:
+    rules:
+      # Tests are long tables and scripts by nature; they stay typed and
+      # exhaustive, but are not held to the size limits.
+      - path: _test\.go
+        linters: [cyclop, gocognit, funlen, nestif, dupl, maintidx, errcheck, forcetypeassert, unparam]
+
+issues:
+  uniq-by-line: false
+  max-issues-per-linter: 0
+  max-same-issues: 0

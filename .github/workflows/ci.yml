@@ -39,6 +39,11 @@ jobs:
       - name: vet
         run: go vet ./...
 
+      - name: lint
+        # Size limits, exhaustive switches over enums and sum types, no
+        # unexplained suppressions: .golangci.yml is the list.
+        run: make lint
+
       - name: test
         # -race because the kernel's claims are about concurrency: one hear body
         # is one critical section, and .secret must not race on a fresh home.
