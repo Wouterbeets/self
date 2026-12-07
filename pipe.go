@@ -251,7 +251,7 @@ func settle(home string, key []byte, b batch, by string) (outcome, error) {
 			o.refused = append(o.refused, fmt.Sprintf("%s/%s: %s", a.Type, a.Name, refusal))
 			continue
 		}
-		if _, err := materialize(home, st, r.Type, r.Name); err != nil {
+		if err := st.byRef[r.ref()].write(scriptPath(home, r.Type, r.Name)); err != nil {
 			fmt.Fprintf(os.Stderr, "self: installed %s but could not write cap/: %s (a later run re-derives it)\n", r.ref().key(), err)
 		}
 		o.installed = append(o.installed, r.ref().key())

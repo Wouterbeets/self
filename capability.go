@@ -235,8 +235,7 @@ func scriptPath(home string, typ kind, name string) string {
 }
 
 // materialize makes the installed script on disk the one the log holds, and
-// returns its path. A file that differs, by a hand edit or an older install,
-// is replaced: the log is the authority.
+// returns its path. A file that differs is replaced: the log is the authority.
 func materialize(home string, st *state, typ kind, name string) (string, error) {
 	c := st.cap(typ, name)
 	switch {
@@ -250,12 +249,29 @@ func materialize(home string, st *state, typ kind, name string) (string, error) 
 		return "", fmt.Errorf("%s %q is declared but pending: no script has been authored for it yet", typ, name)
 	}
 	path := scriptPath(home, typ, name)
-	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
-		if have, err := os.ReadFile(path); err == nil && string(have) == c.Receipt.Script {
-			return path, nil
-		}
+	if c.onDisk(path) {
+		return path, nil
 	}
-	return path, writeFileAtomic(path, []byte(c.Receipt.Script), 0755, os.Rename)
+	return path, c.write(path)
+}
+
+func (c *capability) write(path string) error {
+	return writeFileAtomic(path, []byte(c.Receipt.Script), 0755, os.Rename)
+}
+
+// onDisk reports whether the file at path is the installed script. A file
+// that is there and differs was edited by hand, and that is said. Nothing
+// there, or the link an earlier kernel left, is only a script not yet written.
+func (c *capability) onDisk(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	have, err := os.ReadFile(path)
+	if err == nil && string(have) != c.Receipt.Script {
+		fmt.Fprintf(os.Stderr, "self: %s: the script on disk did not match the log — restored from the receipt at seq %d\n", c.key(), c.RcptSeq)
+	}
+	return err == nil && string(have) == c.Receipt.Script
 }
 
 // rehydrate makes cap/ match the log exactly: every installed script written,

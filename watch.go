@@ -95,8 +95,9 @@ func (w *watcher) poll() ([]Event, error) {
 	return events, nil
 }
 
-// readLines parses the whole lines of the log from offset on and says how
-// many bytes they took. A last line still being written is left for next time.
+// readLines parses the log from offset on and says how many bytes it read as
+// events. A last line still being written is left for the next read; one that
+// lacks only its newline is a record, as it is to every other reader.
 func readLines(path string, offset int64) ([]Event, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -110,7 +111,10 @@ func readLines(path string, offset int64) ([]Event, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	data = data[:bytes.LastIndexByte(data, '\n')+1]
+	last := data[bytes.LastIndexByte(data, '\n')+1:]
+	if json.Unmarshal(bytes.TrimSpace(last), &Event{}) != nil {
+		data = data[:len(data)-len(last)]
+	}
 	events, err := parseEvents(data)
 	return events, int64(len(data)), err
 }

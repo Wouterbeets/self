@@ -251,3 +251,24 @@ func TestCommandConsumesIsSignedAndOldReceiptsVerify(t *testing.T) {
 		t.Fatalf("command consumes not signed or shown: %+v\n%s", r, page)
 	}
 }
+
+// A record that lacks only its newline is a record to every reader, and a
+// watcher is one: it must not sit on the last event until the next append.
+func TestWatchSeesAFinalRecordWithoutItsNewline(t *testing.T) {
+	h := home(t)
+	heard(t, h, line(t, "sample.one", map[string]int{"n": 1})+line(t, "sample.two", map[string]int{"n": 2}))
+	log, err := os.ReadFile(logPath(h))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath(h), bytes.TrimSuffix(log, []byte("\n")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := cmdWatch(h, []string{"--after", noHead, "--timeout", "1s", "sample."}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(out.String(), "\n"); got != 2 || !strings.Contains(out.String(), "sample.two") {
+		t.Fatalf("the watcher printed %d event(s), not both: %q", got, out.String())
+	}
+}
