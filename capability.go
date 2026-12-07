@@ -5,8 +5,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,10 +20,46 @@ import (
 	"time"
 )
 
+// kind is what a capability is: a command acts and may append, a view reads.
+type kind string
+
 const (
-	kindCommand = "command"
-	kindView    = "view"
+	kindCommand kind = "command"
+	kindView    kind = "view"
 )
+
+// verb is the CLI word that reaches a capability of this kind.
+func (k kind) verb() string {
+	if k == kindView {
+		return "view"
+	}
+	return "run"
+}
+
+func (k kind) other() kind {
+	if k == kindView {
+		return kindCommand
+	}
+	return kindView
+}
+
+// ref names one capability.
+type ref struct {
+	Type kind   `json:"type"`
+	Name string `json:"name"`
+}
+
+func (r ref) key() string { return string(r.Type) + "/" + r.Name }
+
+func (r ref) valid() bool {
+	if (r.Type != kindCommand && r.Type != kindView) || r.Name == "" || len(r.Name) > 200 || strings.Contains(r.Name, `\`) {
+		return false
+	}
+	// A leading dot also rules out "." and ".."; "run" is the script's own file.
+	return !slices.ContainsFunc(strings.Split(r.Name, "/"), func(seg string) bool {
+		return seg == "" || seg == "run" || strings.HasPrefix(seg, ".") || len(seg) > 64
+	})
+}
 
 type decl struct {
 	Name        string   `json:"name"`
@@ -52,15 +86,11 @@ const atomicAttempts = 8
 const summaryBudget = 110
 
 func (d decl) summary() string {
-	if s := oneLineOrEmpty(d.Summary); s != "" {
-		return clip(s, summaryBudget)
-	}
-	return clip(firstSentence(oneLine(d.Description)), summaryBudget)
+	return clip(cmp.Or(oneLine(d.Summary), firstSentence(cmp.Or(oneLine(d.Description), "(no description)"))), summaryBudget)
 }
 
 type capability struct {
-	Type    string
-	Name    string
+	ref
 	Decl    decl
 	DeclSeq int
 	Receipt *receipt
@@ -69,17 +99,19 @@ type capability struct {
 	Reject  *rejection
 }
 
-func (c *capability) key() string { return c.Type + "/" + c.Name }
-
 func (c *capability) Pending() bool { return c.Receipt == nil || c.RcptSeq < c.DeclSeq }
 
+// rejection is a refusal to install a script. Its type and name are whatever
+// the script claimed, and may name no capability at all.
 type rejection struct {
 	Seq     int    `json:"-"`
-	Type    string `json:"type,omitempty"`
+	Type    kind   `json:"type,omitempty"`
 	Name    string `json:"name,omitempty"`
 	Reason  string `json:"reason"`
 	Excerpt string `json:"excerpt,omitempty"`
 }
+
+func (r rejection) ref() ref { return ref{r.Type, r.Name} }
 
 const excerptCap = 1024
 
@@ -87,9 +119,10 @@ type state struct {
 	Events  []Event
 	Key     []byte
 	Caps    []*capability
-	byKey   map[string]*capability
 	Reject  []*rejection
 	Intents []*intentItem
+	byRef   map[ref]*capability
+	rejects map[ref]*rejection
 }
 
 func loadState(home string) (*state, error) {
@@ -101,214 +134,142 @@ func loadState(home string) (*state, error) {
 }
 
 func replay(events []Event, key []byte) *state {
-	st := &state{Events: events[:0], Key: key, byKey: map[string]*capability{}}
+	st := &state{Events: events[:0], Key: key, byRef: map[ref]*capability{}, rejects: map[ref]*rejection{}}
 	st.apply(events)
 	return st
 }
 
-func (st *state) apply(events []Event) {
-	st.Events = append(st.Events, events...)
-	rejects := map[string]*rejection{}
-	for _, r := range st.Reject {
-		rejects[r.Type+"/"+r.Name] = r
-	}
-
-	live := func(typ, name string) *capability {
-		k := typ + "/" + name
-		if c, ok := st.byKey[k]; ok {
-			return c
-		}
-		c := &capability{Type: typ, Name: name}
-		st.byKey[k] = c
-		st.Caps = append(st.Caps, c)
-		return c
-	}
-
-	for _, e := range events {
-		st.applyIntent(e)
-		switch e.Name {
-		case "command.declared", "view.declared":
-			typ := strings.TrimSuffix(e.Name, ".declared")
-			var d decl
-			if json.Unmarshal(e.Payload, &d) != nil || !validCapability(typ, d.Name) || !validResident(d.Resident) || (typ == kindView && d.Resident != "") {
-				continue
-			}
-			c := live(typ, d.Name)
-			c.Decl, c.DeclSeq = d, e.Seq
-
-		case "script.installed":
-			if e.Via != doorKernel {
-				continue // a genuine receipt replayed through hear would re-install
-			}
-			r, ok := verifyReceipt(st.Key, e.Payload)
-			if !ok {
-				continue
-			}
-			c := live(r.Type, r.Name)
-			c.Receipt, c.RcptSeq, c.RcptAt = &r, e.Seq, e.OccurredAt
-			delete(rejects, r.Type+"/"+r.Name)
-			for k, rej := range rejects {
-				if !validCapability(rej.Type, rej.Name) {
-					delete(rejects, k) // nameless refusals cannot close on their own key
-				}
-			}
-
-		case "script.rejected":
-			if e.Via != doorKernel {
-				continue
-			}
-			var r rejection
-			if json.Unmarshal(e.Payload, &r) != nil || r.Reason == "" {
-				continue
-			}
-			r.Seq = e.Seq
-			rejects[r.Type+"/"+r.Name] = &r
-
-		case "capability.retired":
-			var t struct{ Type, Name string }
-			if json.Unmarshal(e.Payload, &t) != nil || !validCapability(t.Type, t.Name) {
-				continue
-			}
-			k := t.Type + "/" + t.Name
-			delete(st.byKey, k)
-			delete(rejects, k)
-			st.Caps = slices.DeleteFunc(st.Caps, func(c *capability) bool { return c.key() == k })
-		}
-	}
-
-	for _, c := range st.Caps {
-		c.Reject = rejects[c.key()]
-	}
-	st.Reject = slices.SortedFunc(maps.Values(rejects), func(a, b *rejection) int { return a.Seq - b.Seq })
+// replayers is how each kernel event changes state. Every other event is
+// domain data: kept, fed to the capabilities that consume it, never read here.
+var replayers = map[string]func(*state, Event){
+	"command.declared":  (*state).declare,
+	"view.declared":     (*state).declare,
+	evScriptInstalled:   (*state).install,
+	evScriptRejected:    (*state).reject,
+	evCapabilityRetired: (*state).retire,
+	evIntentDeclared:    local((*state).declareIntent),
+	evIntentClosed:      local((*state).closeIntent),
+	evIntentKept:        local((*state).keepIntent),
 }
 
-func (st *state) cap(typ, name string) *capability { return st.byKey[typ+"/"+name] }
-
-func (st *state) list(typ string) []*capability {
-	var out []*capability
-	for _, c := range st.Caps {
-		if c.Type == typ {
-			out = append(out, c)
+func (st *state) apply(events []Event) {
+	st.Events = append(st.Events, events...)
+	for _, e := range events {
+		if replay := replayers[e.Name]; replay != nil {
+			replay(st, e)
 		}
 	}
-	return out
+	for _, c := range st.Caps {
+		c.Reject = st.rejects[c.ref]
+	}
+	st.Reject = slices.SortedFunc(maps.Values(st.rejects), func(a, b *rejection) int { return a.Seq - b.Seq })
+}
+
+func (st *state) live(r ref) *capability {
+	if c, ok := st.byRef[r]; ok {
+		return c
+	}
+	c := &capability{ref: r}
+	st.byRef[r] = c
+	st.Caps = append(st.Caps, c)
+	return c
+}
+
+func (st *state) declare(e Event) {
+	var d decl
+	typ := kind(strings.TrimSuffix(e.Name, ".declared"))
+	if json.Unmarshal(e.Payload, &d) != nil || !(ref{typ, d.Name}).valid() || !validResident(d.Resident) || (typ == kindView && d.Resident != "") {
+		return
+	}
+	c := st.live(ref{typ, d.Name})
+	c.Decl, c.DeclSeq = d, e.Seq
+}
+
+func (st *state) install(e Event) {
+	r, ok := verifyReceipt(st.Key, e.Payload)
+	if e.Via != doorKernel || !ok { // a genuine receipt replayed through hear would re-install
+		return
+	}
+	c := st.live(r.ref())
+	c.Receipt, c.RcptSeq, c.RcptAt = &r, e.Seq, e.OccurredAt
+	// An install closes its own refusal, and every refusal that names nothing:
+	// those cannot close on their own key.
+	maps.DeleteFunc(st.rejects, func(k ref, rej *rejection) bool {
+		return k == c.ref || !rej.ref().valid()
+	})
+}
+
+func (st *state) reject(e Event) {
+	var r rejection
+	if e.Via != doorKernel || json.Unmarshal(e.Payload, &r) != nil || r.Reason == "" {
+		return
+	}
+	r.Seq = e.Seq
+	st.rejects[r.ref()] = &r
+}
+
+func (st *state) retire(e Event) {
+	var r ref
+	if json.Unmarshal(e.Payload, &r) != nil || !r.valid() {
+		return
+	}
+	delete(st.byRef, r)
+	delete(st.rejects, r)
+	st.Caps = slices.DeleteFunc(st.Caps, func(c *capability) bool { return c.ref == r })
+}
+
+func (st *state) cap(typ kind, name string) *capability { return st.byRef[ref{typ, name}] }
+
+func (st *state) list(typ kind) []*capability {
+	return filter(st.Caps, func(c *capability) bool { return c.Type == typ })
 }
 
 func (st *state) pending() []*capability {
-	var out []*capability
-	for _, c := range st.Caps {
-		if c.Pending() {
-			out = append(out, c)
-		}
-	}
-	return out
+	return filter(st.Caps, (*capability).Pending)
 }
 
-func (st *state) capabilitiesReady() bool { return len(st.pending()) == 0 && len(st.Reject) == 0 }
+func capDir(home string) string { return filepath.Join(home, "cap") }
 
-func validCapability(typ, name string) bool {
-	if (typ != kindCommand && typ != kindView) || name == "" || len(name) > 200 || strings.Contains(name, `\`) {
-		return false
-	}
-	for _, seg := range strings.Split(name, "/") {
-		// A leading dot also rules out "." and "..".
-		if seg == "" || seg == "run" || strings.HasPrefix(seg, ".") || len(seg) > 64 {
-			return false
-		}
-	}
-	return true
+func scriptPath(home string, typ kind, name string) string {
+	return filepath.Join(capDir(home), string(typ), name, "run")
 }
 
-func capDir(home string) string              { return filepath.Join(home, "cap") }
-func blobDir(home string) string             { return filepath.Join(home, "cap", "blob") }
-func blobPath(home, sum string) string       { return filepath.Join(blobDir(home), sum) }
-func linkPath(home, typ, name string) string { return filepath.Join(capDir(home), typ, name, "run") }
-
-func materialize(home string, st *state, typ, name string) (string, error) {
+// materialize makes the installed script on disk the one the log holds, and
+// returns its path. A file that differs, by a hand edit or an older install,
+// is replaced: the log is the authority.
+func materialize(home string, st *state, typ kind, name string) (string, error) {
 	c := st.cap(typ, name)
 	switch {
+	case c == nil && st.cap(typ.other(), name) != nil:
+		return "", fmt.Errorf("no %s %q in this log — but there is a %s by that name: try `self %s %s`", typ, name, typ.other(), typ.other().verb(), name)
 	case c == nil:
-		other := otherKind(typ)
-		if st.cap(other, name) != nil {
-			return "", fmt.Errorf("no %s %q in this log — but there is a %s by that name: try `self %s %s`",
-				typ, name, other, map[string]string{kindCommand: "run", kindView: "view"}[other], name)
-		}
 		return "", fmt.Errorf("no %s %q in this log — declare it, or check `self brief`", typ, name)
 	case c.Receipt == nil && st.Key == nil && len(st.Events) > 0:
 		return "", fmt.Errorf("%s %q: no receipt verifies under this instance's key — is .secret missing next to events.jsonl?", typ, name)
 	case c.Receipt == nil:
 		return "", fmt.Errorf("%s %q is declared but pending: no script has been authored for it yet", typ, name)
 	}
-
-	script := c.Receipt.Script
-	hexsum := fmt.Sprintf("%x", sha256.Sum256([]byte(script)))
-	blob := blobPath(home, hexsum)
-
-	if have, err := os.ReadFile(blob); err != nil || string(have) != script {
-		if err == nil {
-			fmt.Fprintf(os.Stderr, "self: %s/%s: blob %s did not match its own hash — restored from the receipt at seq %d\n", typ, name, hexsum[:12], c.RcptSeq)
-		}
-		if err := writeFileAtomic(blob, []byte(script), 0755, os.Rename); err != nil {
-			return "", err
+	path := scriptPath(home, typ, name)
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		if have, err := os.ReadFile(path); err == nil && string(have) == c.Receipt.Script {
+			return path, nil
 		}
 	}
-	if err := linkBlob(home, typ, name, hexsum); err != nil {
-		return "", err
-	}
-	return blob, nil
+	return path, writeFileAtomic(path, []byte(c.Receipt.Script), 0755, os.Rename)
 }
 
-func writeFileAtomic(path string, data []byte, mode os.FileMode, publish func(string, string) error) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(data)
-	if err := errors.Join(err, tmp.Chmod(mode), tmp.Close()); err != nil {
-		return err
-	}
-	return publish(tmp.Name(), path)
-}
-
-func linkBlob(home, typ, name, sum string) error {
-	link := linkPath(home, typ, name)
-	rel, err := filepath.Rel(filepath.Dir(link), blobPath(home, sum))
-	if err != nil {
-		return err
-	}
-	if have, err := os.Readlink(link); err == nil && have == rel {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(link), 0755); err != nil {
-		return err
-	}
-	tmp, err := os.MkdirTemp(filepath.Dir(link), ".link-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmp)
-	staged := filepath.Join(tmp, "run")
-	if err := os.Symlink(rel, staged); err != nil {
-		return err
-	}
-	return os.Rename(staged, link)
-}
-
+// rehydrate makes cap/ match the log exactly: every installed script written,
+// everything else under its command and view trees removed.
 func rehydrate(home string) error {
 	unlock, err := lockLog(home)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	events, err := readEvents(home)
+	st, err := loadState(home)
 	if err != nil {
 		return err
 	}
-	st := replay(events, secret(home))
 	keep := map[string]bool{}
 	var failures error
 	installed, removed := 0, 0
@@ -316,12 +277,8 @@ func rehydrate(home string) error {
 		if c.Receipt == nil {
 			continue
 		}
-		sum := sha256.Sum256([]byte(c.Receipt.Script))
-		for _, path := range []string{linkPath(home, c.Type, c.Name), blobPath(home, hex.EncodeToString(sum[:]))} {
-			for path != capDir(home) {
-				keep[path] = true
-				path = filepath.Dir(path)
-			}
+		for path := scriptPath(home, c.Type, c.Name); path != capDir(home); path = filepath.Dir(path) {
+			keep[path] = true
 		}
 		if _, err := materialize(home, st, c.Type, c.Name); err != nil {
 			failures = errors.Join(failures, fmt.Errorf("%s: %w", c.key(), err))
@@ -329,8 +286,9 @@ func rehydrate(home string) error {
 		}
 		installed++
 	}
-	for _, kind := range []string{kindCommand, kindView, "blob"} {
-		n, err := prune(filepath.Join(capDir(home), kind), keep)
+	// blob is where an earlier kernel kept script bytes; nothing points there now.
+	for _, tree := range []string{string(kindCommand), string(kindView), "blob"} {
+		n, err := prune(filepath.Join(capDir(home), tree), keep)
 		removed += n
 		failures = errors.Join(failures, err)
 	}
@@ -339,8 +297,9 @@ func rehydrate(home string) error {
 }
 
 // prune removes everything under root that keep does not name.
-func prune(root string, keep map[string]bool) (removed int, err error) {
-	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+func prune(root string, keep map[string]bool) (int, error) {
+	removed := 0
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if os.IsNotExist(err) {
 			return nil
 		}
@@ -359,54 +318,68 @@ func prune(root string, keep map[string]bool) (removed int, err error) {
 	return removed, err
 }
 
-func scriptEnv(selfHome, work string) []string {
-	if selfHome != "" {
-		cwd, _ := os.Getwd()
-		env := []string{"SELF_HOME=" + selfHome, "SELF_CWD=" + cwd}
-		for _, kv := range os.Environ() {
-			if k, _, ok := strings.Cut(kv, "="); ok && k != "SELF_HOME" && k != "SELF_CWD" {
-				env = append(env, kv)
-			}
-		}
-		return env
-	}
-	env := []string{
-		"HOME=" + work,
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"TZ=UTC",
-		"LC_ALL=C",
-		"PYTHONHASHSEED=0", // otherwise set iteration is per-process random
-	}
+// environ is the caller's environment, narrowed to the keys keep admits and
+// without the two variables the kernel sets itself.
+func environ(keep func(key string) bool) []string {
+	var env []string
 	for _, kv := range os.Environ() {
-		if k, _, ok := strings.Cut(kv, "="); ok && strings.HasPrefix(k, "SELF_") && k != "SELF_HOME" && k != "SELF_CWD" {
+		if k, _, ok := strings.Cut(kv, "="); ok && k != "SELF_HOME" && k != "SELF_CWD" && keep(k) {
 			env = append(env, kv)
 		}
 	}
 	return env
 }
 
+// commandEnv is the caller's world: a command acts in it.
+func commandEnv(home string) []string {
+	cwd, _ := os.Getwd()
+	return append([]string{"SELF_HOME=" + home, "SELF_CWD=" + cwd}, environ(func(string) bool { return true })...)
+}
+
+// viewEnv is fixed, so the same events print the same bytes; only the caller's
+// SELF_* configuration passes through.
+func viewEnv(scratch string) []string {
+	return append([]string{
+		"HOME=" + scratch,
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"TZ=UTC",
+		"LC_ALL=C",
+		"PYTHONHASHSEED=0", // otherwise set iteration is per-process random
+	}, environ(func(k string) bool { return strings.HasPrefix(k, "SELF_") })...)
+}
+
 func feed(w io.WriteCloser, events []Event) {
 	go func() {
+		defer w.Close()
 		enc := json.NewEncoder(w)
 		for i := range events {
-			if err := enc.Encode(events[i]); err != nil {
-				break
+			if enc.Encode(events[i]) != nil {
+				return
 			}
 		}
-		w.Close()
 	}()
 }
 
-func runCommand(home string, st *state, name string, args []string, via, by string, diag ...io.Writer) ([]Event, error) {
+// invocation is one `self run`: which command, with what, stamped how, and
+// where the command's own words go.
+type invocation struct {
+	name    string
+	args    []string
+	via, by string
+	stderr  io.Writer
+	shown   io.Writer // stdout lines that are not events
+}
+
+func runCommand(home string, st *state, inv invocation) ([]Event, error) {
 	var input []byte
-	if c := st.cap(kindCommand, name); c != nil && c.Decl.Stdin && c.Decl.Resident == "" {
+	if c := st.cap(kindCommand, inv.name); c != nil && c.Decl.Stdin && c.Decl.Resident == "" {
 		var err error
 		if input, err = io.ReadAll(os.Stdin); err != nil {
 			return nil, err
 		}
 	}
 	for attempt := 1; ; attempt++ {
-		out, err := runCommandOnce(home, st, name, args, via, by, input, diag...)
+		out, err := runCommandOnce(home, st, inv, input)
 		if !errors.Is(err, errLogChanged) || attempt == atomicAttempts {
 			return out, err
 		}
@@ -416,25 +389,18 @@ func runCommand(home string, st *state, name string, args []string, via, by stri
 	}
 }
 
-func runCommandOnce(home string, st *state, name string, args []string, via, by string, input []byte, diag ...io.Writer) ([]Event, error) {
-	bin, err := materialize(home, st, kindCommand, name)
+func runCommandOnce(home string, st *state, inv invocation, input []byte) ([]Event, error) {
+	bin, err := materialize(home, st, kindCommand, inv.name)
 	if err != nil {
 		return nil, err
 	}
-	c := st.cap(kindCommand, name)
+	c := st.cap(kindCommand, inv.name)
 	if c.Decl.Resident != "" {
-		return nil, fmt.Errorf("command %q is resident (%s): the caller that needs it starts %s and keeps it running, so self does not run it", name, c.Decl.Resident, linkPath(home, kindCommand, name))
+		return nil, fmt.Errorf("command %q is resident (%s): the caller that needs it starts %s and keeps it running, so self does not run it", inv.name, c.Decl.Resident, bin)
 	}
 	events := consumed(st.Events, c.Receipt.Consumes)
-	stderr, shown := io.Writer(os.Stderr), io.Discard
-	if len(diag) > 0 && diag[0] != nil {
-		stderr = diag[0]
-	}
-	if len(diag) > 1 && diag[1] != nil {
-		shown = diag[1]
-	}
-	cmd := exec.Command(bin, args...)
-	cmd.Env, cmd.Dir, cmd.Stderr = scriptEnv(home, home), home, stderr
+	cmd := exec.Command(bin, inv.args...)
+	cmd.Env, cmd.Dir, cmd.Stderr = commandEnv(home), home, inv.stderr
 	var log io.WriteCloser
 	if c.Decl.Stdin {
 		r, w, err := os.Pipe()
@@ -454,69 +420,63 @@ func runCommandOnce(home string, st *state, name string, args []string, via, by 
 		return nil, err
 	}
 	feed(log, events)
-
-	var out []Event
-	var parseErr error
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 1024*1024), lineLimit)
-	for sc.Scan() {
-		raw := sc.Text()
-		line := strings.TrimSpace(raw)
-		p, ok := eventLine(line)
-		if !ok {
-			if strings.HasPrefix(line, "{") {
-				parseErr = fmt.Errorf("command %q printed a line that looks like an event and is not one (it needs a lowercase dotted name and a payload): %s", name, trunc(line, 120))
-				continue
-			}
-			fmt.Fprintln(shown, raw)
-			continue
-		}
-		e := newEvent(p.Name, p.Payload)
-		e.Via, e.By = via, by
-		out = append(out, e)
-	}
-	if err := sc.Err(); err != nil {
-		if cmd.Process != nil {
-			cmd.Process.Kill()
-		}
-		cmd.Wait()
-		return nil, fmt.Errorf("reading command %q output: %w (nothing appended)", name, err)
+	out, malformed, err := emitted(stdout, inv)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("reading command %q output: %w (nothing appended)", inv.name, err)
 	}
 	if err := cmd.Wait(); err != nil {
-		return nil, fmt.Errorf("command %q exited: %w (nothing appended)", name, err)
+		return nil, fmt.Errorf("command %q exited: %w (nothing appended)", inv.name, err)
 	}
-	if parseErr != nil {
-		return nil, fmt.Errorf("%w (nothing appended)", parseErr)
+	if malformed != "" {
+		return nil, fmt.Errorf("command %q printed a line that looks like an event and is not one (it needs a lowercase dotted name and a payload): %s (nothing appended)", inv.name, trunc(malformed, 120))
 	}
-	var after []string
-	if c.Decl.Atomic {
-		after = append([]string{head(events)}, c.Receipt.Consumes...)
-	}
-	if err := ingest(home, out, nil, nil, by, io.Discard, after...); err != nil {
+	if err := ingest(home, batch{events: out}, inv.by, io.Discard, c.unchanged(events)); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func runView(home string, st *state, name string, args ...string) ([]byte, error) {
-	return runViewDiag(home, st, name, os.Stderr, args...)
-}
-
-func runViewDiag(home string, st *state, name string, diag io.Writer, args ...string) ([]byte, error) {
-	if name == "log" && st.cap(kindView, "log") == nil {
-		all := false
-		for _, a := range args {
-			if a != "--all" {
-				return nil, fmt.Errorf("built-in view %q takes only --all", name)
-			}
-			all = true
-		}
-		return builtinLogView(st, all), nil
+// unchanged is the condition an atomic command's batch commits under: that
+// the events it decided from are still all there is of what it consumes.
+func (c *capability) unchanged(read []Event) *condition {
+	if !c.Decl.Atomic {
+		return nil
 	}
-	return executeView(context.Background(), home, st, name, args, diag, 0)
+	return &condition{head: head(read), consumes: c.Receipt.Consumes}
 }
 
-func executeView(ctx context.Context, home string, st *state, name string, args []string, diag io.Writer, waitDelay time.Duration) ([]byte, error) {
+// emitted reads what a command printed: event lines become events, a line that
+// opens like one and is not is malformed, and the rest is shown to the caller.
+func emitted(stdout io.Reader, inv invocation) ([]Event, string, error) {
+	var out []Event
+	malformed := ""
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 1024*1024), lineLimit)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		switch p, ok := eventLine(line); {
+		case ok:
+			e := newEvent(p.Name, p.Payload)
+			e.Via, e.By = inv.via, inv.by
+			out = append(out, e)
+		case strings.HasPrefix(line, "{"):
+			malformed = line
+		default:
+			fmt.Fprintln(inv.shown, sc.Text())
+		}
+	}
+	return out, malformed, sc.Err()
+}
+
+// runView replays a view over the events it consumes. The view gets a scratch
+// directory and no path to the instance. The built-in log view answers when no
+// view named log is declared.
+func runView(ctx context.Context, home string, st *state, name string, args []string, diag io.Writer) ([]byte, error) {
+	if name == "log" && st.cap(kindView, "log") == nil {
+		return builtinLogView(st, args)
+	}
 	bin, err := materialize(home, st, kindView, name)
 	if err != nil {
 		return nil, err
@@ -527,8 +487,10 @@ func executeView(ctx context.Context, home string, st *state, name string, args 
 	}
 	defer os.RemoveAll(scratch)
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env, cmd.Dir, cmd.Stderr = scriptEnv("", scratch), scratch, diag
-	cmd.WaitDelay = waitDelay
+	cmd.Env, cmd.Dir, cmd.Stderr = viewEnv(scratch), scratch, diag
+	if _, bounded := ctx.Deadline(); bounded {
+		cmd.WaitDelay = 100 * time.Millisecond
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -542,31 +504,21 @@ func executeView(ctx context.Context, home string, st *state, name string, args 
 }
 
 func consumed(events []Event, consumes []string) []Event {
-	if len(consumes) == 0 {
+	if len(consumes) == 0 || slices.Contains(consumes, "*") {
 		return events
 	}
-	want := map[string]bool{}
-	for _, c := range consumes {
-		if c == "*" {
-			return events
-		}
-		want[c] = true
-	}
-	var out []Event
-	for _, e := range events {
-		if want[e.Name] {
-			out = append(out, e)
-		}
-	}
-	return out
+	return filter(events, func(e Event) bool { return slices.Contains(consumes, e.Name) })
 }
 
 const builtinLogTail = 10
 
-func builtinLogView(st *state, all bool) []byte {
+func builtinLogView(st *state, args []string) ([]byte, error) {
+	if slices.ContainsFunc(args, func(a string) bool { return a != "--all" }) {
+		return nil, fmt.Errorf("built-in view %q takes only --all", "log")
+	}
 	events := st.Events
 	var b strings.Builder
-	if !all && len(events) > builtinLogTail {
+	if len(args) == 0 && len(events) > builtinLogTail {
 		fmt.Fprintf(&b, "# last %d of %d events · `self view log --all` for the whole log\n", builtinLogTail, len(events))
 		events = events[len(events)-builtinLogTail:]
 	}
@@ -575,5 +527,5 @@ func builtinLogView(st *state, all bool) []byte {
 			e.Seq, e.OccurredAt.Format(time.RFC3339), e.Name, e.Via, cmp.Or(e.By, "-"),
 			trunc(compact(e.Payload), 200))
 	}
-	return []byte(b.String())
+	return []byte(b.String()), nil
 }

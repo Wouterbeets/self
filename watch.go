@@ -2,25 +2,121 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
 
-func head(events []Event) string {
-	if len(events) == 0 {
-		return "empty"
-	}
-	return events[len(events)-1].ID
+// watcher follows the log from a cursor. The cursor is an event id, not a
+// sequence number that can be silently reused after a replaced or damaged log.
+type watcher struct {
+	home   string
+	after  string      // the last event seen; noHead for none
+	file   os.FileInfo // the log as last read; nil before the first read, and while there is no log
+	offset int64       // how far into it
 }
 
-// Watch returns the first matching batch, or each one with --follow. Its cursor
-// is an event ID, not a sequence number that can be silently reused after a
-// replaced or damaged log.
+// newWatcher starts at the given cursor, or, given none, at the end of the log.
+func newWatcher(home, after string) (*watcher, error) {
+	w := &watcher{home: home, after: cmp.Or(after, noHead)}
+	if after != "" {
+		return w, nil
+	}
+	f, err := os.Open(logPath(home))
+	if os.IsNotExist(err) {
+		return w, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	t, err := scanTail(f)
+	if err != nil {
+		return nil, err
+	}
+	w.after, w.offset = t.head, t.size
+	if t.torn {
+		w.offset = t.end
+	}
+	w.file, err = f.Stat()
+	return w, err
+}
+
+// gone is the log having no file: nothing to read for a watcher that has seen
+// nothing, and a lost cursor for any other.
+func (w *watcher) gone() error {
+	if w.after != noHead {
+		return w.lost()
+	}
+	w.file, w.offset = nil, 0
+	return nil
+}
+
+func (w *watcher) lost() error {
+	return fmt.Errorf("watch cursor %q missing; reread the log", w.after)
+}
+
+// poll returns the events after the cursor and moves it past them. A log that
+// is the same file, only longer, is read from where the last poll stopped;
+// any other is read whole and must still hold the cursor.
+func (w *watcher) poll() ([]Event, error) {
+	info, err := os.Stat(logPath(w.home))
+	if os.IsNotExist(err) {
+		return nil, w.gone()
+	}
+	if err != nil {
+		return nil, err
+	}
+	resumed := w.file != nil && os.SameFile(info, w.file) && info.Size() >= w.offset
+	if !resumed {
+		w.offset = 0
+	}
+	events, read, err := readLines(logPath(w.home), w.offset)
+	if err != nil {
+		return nil, err
+	}
+	if !resumed && w.after != noHead {
+		at := slices.IndexFunc(events, func(e Event) bool { return e.ID == w.after })
+		if at < 0 {
+			return nil, w.lost()
+		}
+		events = events[at+1:]
+	}
+	w.file, w.offset = info, w.offset+read
+	if len(events) > 0 {
+		w.after = head(events)
+	}
+	return events, nil
+}
+
+// readLines parses the whole lines of the log from offset on and says how
+// many bytes they took. A last line still being written is left for next time.
+func readLines(path string, offset int64) ([]Event, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil, 0, err
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, 0, err
+	}
+	data = data[:bytes.LastIndexByte(data, '\n')+1]
+	events, err := parseEvents(data)
+	return events, int64(len(data)), err
+}
+
+// cmdWatch prints the first batch of matching events, or with --follow every
+// batch until the timeout. It appends nothing.
 func cmdWatch(home string, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("watch", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -30,104 +126,38 @@ func cmdWatch(home string, args []string, out io.Writer) error {
 	if err := flags.Parse(args); err != nil || flags.NArg() > 1 || *timeout <= 0 {
 		return fmt.Errorf("usage: self watch [--after <id|empty>] [--timeout 10m] [--follow] [event-prefix]")
 	}
-	deadline := time.Now().Add(*timeout)
-	var previous os.FileInfo
-	var offset int64
-	seeded := false
+	w, err := newWatcher(home, *after)
+	if err != nil {
+		return err
+	}
+	return w.print(out, flags.Arg(0), *follow, time.Now().Add(*timeout))
+}
 
-	if *after == "" {
-		id, off, info, err := tailHead(home)
+// print writes each matching event as a line until one batch has matched, or
+// with follow until the deadline.
+func (w *watcher) print(out io.Writer, prefix string, follow bool, deadline time.Time) error {
+	enc := json.NewEncoder(out)
+	for {
+		events, err := w.poll()
 		if err != nil {
 			return err
 		}
-		*after, offset, previous, seeded = id, off, info, true
-	}
-
-	for {
-		info, err := os.Stat(logPath(home))
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-
-		var batch []Event
-		switch {
-		case info == nil:
-			if *after != "empty" {
-				return fmt.Errorf("watch cursor %q missing; reread the log", *after)
-			}
-			previous, offset, seeded = nil, 0, true
-
-		case seeded && previous != nil && os.SameFile(info, previous) && info.Size() >= offset:
-			if info.Size() > offset {
-				added, nextOff, err := readAppended(home, offset, info.Size())
-				if err != nil {
-					return err
-				}
-				batch, offset, previous = added, nextOff, info
-			}
-
-		default:
-			events, off, err := readEventsOffset(home)
-			if err != nil {
+		matched := filter(events, func(e Event) bool { return strings.HasPrefix(e.Name, prefix) })
+		for _, e := range matched {
+			if err := enc.Encode(e); err != nil {
 				return err
 			}
-			start := 0
-			if *after != "empty" {
-				for start < len(events) && events[start].ID != *after {
-					start++
-				}
-				if start == len(events) {
-					return fmt.Errorf("watch cursor %q missing; reread the log", *after)
-				}
-				start++
-			}
-			batch, offset, previous, seeded = events[start:], off, info, true
 		}
-
-		found := false
-		for _, e := range batch {
-			if strings.HasPrefix(e.Name, flags.Arg(0)) {
-				if err := json.NewEncoder(out).Encode(e); err != nil {
-					return err
-				}
-				found = true
-			}
-		}
-		if len(batch) > 0 {
-			*after = head(batch)
-		}
-		if found && !*follow {
+		remaining := time.Until(deadline)
+		switch {
+		case len(matched) > 0 && !follow:
 			return nil
-		}
-		if remaining := time.Until(deadline); remaining > 0 {
+		case remaining > 0:
 			time.Sleep(min(remaining, 250*time.Millisecond))
-		} else if *follow {
+		case follow:
 			return nil
-		} else {
+		default:
 			return fmt.Errorf("watch timed out without matching events")
 		}
 	}
-}
-
-func readAppended(home string, offset, size int64) ([]Event, int64, error) {
-	f, err := os.Open(logPath(home))
-	if err != nil {
-		return nil, offset, err
-	}
-	defer f.Close()
-	buf := make([]byte, size-offset)
-	n, err := f.ReadAt(buf, offset)
-	if err != nil && err != io.EOF {
-		return nil, offset, err
-	}
-	buf = buf[:n]
-	nl := bytes.LastIndexByte(buf, '\n')
-	if nl < 0 {
-		return nil, offset, nil
-	}
-	events, err := parseEventBytes(buf[:nl+1], 0)
-	if err != nil {
-		return nil, offset, err
-	}
-	return events, offset + int64(nl) + 1, nil
 }

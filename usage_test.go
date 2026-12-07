@@ -54,6 +54,7 @@ func TestArrivalPointsAtStaleIntents(t *testing.T) {
 		t.Fatalf("a fresh intent read as stale: %q", w)
 	}
 	st.Events[len(st.Events)-1].OccurredAt = time.Now().Add(-2 * untouchedAfter)
+	st = replay(st.Events, st.Key)
 	if w := wantedLine(st); !strings.Contains(w, "1 open over 30 days, oldest intent/x/fresh") {
 		t.Fatalf("a stale intent was not named: %q", w)
 	}
@@ -84,10 +85,12 @@ func TestAKeptIntentIsNotStale(t *testing.T) {
 	heard(t, h, line(t, "intent.kept", map[string]string{"name": "x/long", "reason": "waiting on a real deploy"}))
 	st := replayed(t, h)
 	st.Events[len(st.Events)-2].OccurredAt = time.Now().Add(-2 * untouchedAfter)
+	st = replay(st.Events, st.Key)
 	if w := wantedLine(st); strings.Contains(w, "over 30 days") {
 		t.Fatalf("a kept intent read as stale: %q", w)
 	}
 	st.Events[len(st.Events)-1].OccurredAt = time.Now().Add(-2 * untouchedAfter)
+	st = replay(st.Events, st.Key)
 	if w := wantedLine(st); !strings.Contains(w, "1 open over 30 days") {
 		t.Fatalf("a keep older than 30 days still shielded it: %q", w)
 	}

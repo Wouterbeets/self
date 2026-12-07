@@ -337,7 +337,7 @@ acts in the caller's world, so it keeps the caller's whole environment.
   caller starts `cap/command/<name>/run` with `SELF_HOME` set and owns the
   process and the protocol between them.
   The script is still the reviewable spec: one that builds native code keeps
-  its build in a cache of its own, outside `cap/blob`.
+  its build in a cache of its own, outside `cap/command` and `cap/view`.
 - **view**: a pure function of its events. argv after `self view <name>`; stdin
   exactly its receipt's `consumes` events in log order (`[]` or `["*"]` means
   all); no `SELF_HOME`; cwd an empty scratch directory; stdout opaque bytes for
@@ -391,17 +391,9 @@ local key installs, and only for a capability this log declared and has not
 retired. Anything else in the log is inert.
 
 Never edit `events.jsonl` or author files directly into `cap/`; use the wire.
-Bytes live at `cap/blob/<sha256>`; `cap/<type>/<name>/run` symlinks to the blob.
-Execution resolves the latest live verified receipt, checks the blob's hash,
-rewrites it if it differs, runs it. Hand-edits under `cap/` are overwritten by
-the log.
-
-Two opt-in trees follow the same rule, each kept only if its directory exists.
-`view/<name>` holds what `self view <name>` prints, rewritten after a commit
-only when that output changes. `bin/<name>` is a shim for `self run <name>`,
-so `PATH=$SELF_HOME/bin:$PATH` makes capabilities commands. Anything else in
-them is removed; a projection failure is reported on stderr and never fails a
-commit.
+The script is the file `cap/<type>/<name>/run`. Execution resolves the latest
+live verified receipt, compares the file with the script it signed, rewrites it
+if it differs, runs it. Hand-edits under `cap/` are overwritten by the log.
 
 `self rehydrate` makes disk match the log exactly from `events.jsonl` and
 `.secret` alone: no model, no network.

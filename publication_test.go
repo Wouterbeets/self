@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -41,7 +42,7 @@ func TestConcurrentGivePreservesCuration(t *testing.T) {
 	}
 	results := make(chan error, 8)
 	for range 8 {
-		go func() { results <- cmdGive(h, "note.", dir) }()
+		go func() { results <- cmdGive(h, "note.", dir, io.Discard) }()
 	}
 	wins := 0
 	for range 8 {
@@ -52,7 +53,7 @@ func TestConcurrentGivePreservesCuration(t *testing.T) {
 	if wins != 1 {
 		t.Fatalf("got %d successful exports to one destination", wins)
 	}
-	a, err := readAccount(dir)
+	a, err := readAccount(dir, os.Stdin)
 	if err != nil || len(a.Deposit) != 1 || a.RecordHash != a.Manifest.RecordSha256 {
 		t.Fatalf("export was incomplete or inconsistent: %v", err)
 	}

@@ -35,7 +35,7 @@ func TestCommandOutputIsAnAtomicEventBatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			events, err := runCommand(h, replayed(t, h), "emit", nil, doorCLI, "test-caller")
+			events, err := testRun(h, replayed(t, h), "emit", nil, doorCLI, "test-caller")
 			if !tc.ok {
 				if err == nil {
 					t.Fatal("invalid batch succeeded")
@@ -84,7 +84,7 @@ func TestViewOutputIsOpaqueAndFailureIsAnError(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			out, err := runView(h, replayed(t, h), "render")
+			out, err := testView(h, replayed(t, h), "render")
 			if (err != nil) != tc.fail || string(out) != tc.want {
 				t.Fatalf("output = %q, error = %v", out, err)
 			}
@@ -144,7 +144,7 @@ func TestCLIOutputFailure(t *testing.T) {
 			t.Errorf("%s %v: expected output failure, got %v", tc.verb, tc.args, err)
 		}
 	}
-	page, err := runView(h, replayed(t, h), "journal")
+	page, err := testView(h, replayed(t, h), "journal")
 	if err != nil || !strings.Contains(string(page), "committed") {
 		t.Fatalf("reporting failure lost committed event: %q, %v", page, err)
 	}
@@ -198,7 +198,7 @@ func TestCommandRetirementUsesSharedIngestion(t *testing.T) {
 			if (err == nil) != tc.succeeds {
 				t.Fatalf("unexpected result: %v", err)
 			}
-			_, linkErr := os.Lstat(linkPath(h, kindView, "journal"))
+			_, linkErr := os.Lstat(scriptPath(h, kindView, "journal"))
 			if tc.succeeds {
 				if !os.IsNotExist(linkErr) || replayed(t, h).cap(kindView, "journal") != nil {
 					t.Fatal("committed retirement did not remove capability and link")

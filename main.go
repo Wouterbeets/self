@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,200 +39,234 @@ Environment:
 func main() {
 	home := homeDir()
 	args := os.Args[1:]
-	verb := ""
+	word := ""
 	if len(args) > 0 {
-		verb, args = args[0], args[1:]
+		word, args = args[0], args[1:]
 	}
+	err := dispatch(home, word, args, os.Stdout)
+	if err == nil {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "self: %s\n", err)
+	var exit *exec.ExitError
+	if (word == "run" || word == "view") && errors.As(err, &exit) && exit.ExitCode() > 0 {
+		os.Exit(exit.ExitCode())
+	}
+	os.Exit(1)
+}
 
-	err := dispatch(home, verb, args, os.Stdout)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "self: %s\n", err)
-		var exit *exec.ExitError
-		if (verb == "run" || verb == "view") && errors.As(err, &exit) && exit.ExitCode() > 0 {
-			os.Exit(exit.ExitCode())
-		}
-		os.Exit(1)
+// verb is one word of the CLI. max bounds its arguments; a verb that reads
+// its own leaves it at anyArgs.
+type verb struct {
+	max int
+	run func(home string, args []string, out io.Writer) error
+}
+
+const anyArgs = -1
+
+var verbs = map[string]verb{
+	"":      {0, func(home string, _ []string, out io.Writer) error { return cmdOrient(home, out) }},
+	"setup": {0, say(func() string { return protocolLayer("setup") + "\n" })},
+	"make": {anyArgs, func(home string, args []string, out io.Writer) error {
+		return cmdMake(home, args, os.Stdin, out)
+	}},
+	"prompt": {anyArgs, func(home string, args []string, out io.Writer) error {
+		return cmdSituate(home, strings.Join(args, " "), out)
+	}},
+	"hear":      {anyArgs, hear},
+	"watch":     {anyArgs, cmdWatch},
+	"brief":     {1, briefVerb},
+	"run":       {anyArgs, capabilityVerb(kindCommand, "command")},
+	"view":      {anyArgs, capabilityVerb(kindView, "name")},
+	"learn":     {anyArgs, learn},
+	"give":      {anyArgs, give},
+	"rehydrate": {0, func(home string, _ []string, _ io.Writer) error { return rehydrate(home) }},
+	"help":      {0, say(func() string { return protocolDoc })},
+	"-h":        {0, say(usagePage)},
+	"--help":    {0, say(usagePage)},
+}
+
+func dispatch(home, word string, args []string, out io.Writer) error {
+	v, known := verbs[word]
+	switch {
+	case !known:
+		fmt.Fprintf(os.Stderr, "%s\n\n", cliUsage)
+		return fmt.Errorf("unknown verb %q — to make an ask, use: self prompt %q", word, strings.Join(append([]string{word}, args...), " "))
+	case v.max != anyArgs && len(args) > v.max:
+		return fmt.Errorf("self %s accepts at most %d argument(s); see self --help", word, v.max)
+	}
+	return v.run(home, args, out)
+}
+
+func say(page func() string) func(string, []string, io.Writer) error {
+	return func(_ string, _ []string, out io.Writer) error {
+		_, err := io.WriteString(out, page())
+		return err
 	}
 }
 
-func dispatch(home, verb string, args []string, out io.Writer) error {
-	limits := map[string]int{"": 0, "setup": 0, "brief": 1, "rehydrate": 0, "help": 0, "-h": 0, "--help": 0}
-	if max, fixed := limits[verb]; fixed && len(args) > max {
-		return fmt.Errorf("self %s accepts at most %d argument(s); see self --help", verb, max)
+func usagePage() string {
+	return protocolLayer("core") + "\n\n" +
+		"Run `self` with no arguments to arrive: it only reads, and prints this with everything the instance holds.\n\n" + cliUsage + "\n"
+}
+
+func hear(home string, args []string, out io.Writer) error {
+	var unchanged *condition
+	switch {
+	case len(args) == 2 && args[0] == "--after":
+		unchanged = &condition{head: args[1]}
+	case len(args) != 0:
+		return fmt.Errorf("usage: self hear [--after <head-id|empty>]")
 	}
-	switch verb {
-	case "":
-		return cmdOrient(home, out)
+	input, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return fmt.Errorf("read stdin: %w", err)
+	}
+	return cmdHear(home, input, out, unchanged)
+}
 
-	case "setup":
-		_, err := io.WriteString(out, protocolLayer("setup")+"\n")
+func briefVerb(home string, args []string, out io.Writer) error {
+	st, err := loadState(home)
+	if err != nil {
 		return err
-
-	case "make":
-		return cmdMake(home, args, os.Stdin, out)
-
-	case "prompt":
-		return cmdSituate(home, strings.Join(args, " "), out)
-
-	case "hear":
-		if len(args) != 0 && (len(args) != 2 || args[0] != "--after") {
-			return fmt.Errorf("usage: self hear [--after <head-id|empty>]")
+	}
+	page := brief(home, st) + "\n`self` with no arguments says what this instance is for and what to keep in it.\n"
+	if len(args) > 0 {
+		if page, err = briefOne(st, args[0]); err != nil {
+			return err
 		}
-		if len(args) > 0 {
-			args = args[1:]
-		}
-		input, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return fmt.Errorf("read stdin: %w", err)
-		}
-		return cmdHear(home, input, out, args...)
+	}
+	_, err = io.WriteString(out, page)
+	return err
+}
 
-	case "watch":
-		return cmdWatch(home, args, out)
+func learn(home string, args []string, out io.Writer) error {
+	into := ""
+	if len(args) == 3 && args[0] == "--into" && validIntentName(args[1]) {
+		into, args = args[1], args[2:]
+	}
+	if len(args) != 1 {
+		return fmt.Errorf("usage: self learn [--into <intent-name>] <account-dir|file|->")
+	}
+	return cmdLearn(home, args[0], os.Stdin, out, into)
+}
 
-	case "brief":
+func give(home string, args []string, out io.Writer) error {
+	if len(args) != 2 {
+		return fmt.Errorf("usage: self give <event-prefix | command/<name> | view/<name>> <dir|->")
+	}
+	return cmdGive(home, args[0], args[1], out)
+}
+
+// capabilityVerb is `self run` or `self view`: with no name it lists what
+// there is, and a name that fails says what the capability is for.
+func capabilityVerb(typ kind, operand string) func(string, []string, io.Writer) error {
+	return func(home string, args []string, out io.Writer) error {
 		st, err := loadState(home)
 		if err != nil {
 			return err
-		}
-		page := brief(home, st) + "\n`self` with no arguments says what this instance is for and what to keep in it.\n"
-		if len(args) > 0 {
-			if page, err = briefOne(st, args[0]); err != nil {
-				return err
-			}
-		}
-		_, err = io.WriteString(out, page)
-		return err
-
-	case "run", "view":
-		st, err := loadState(home)
-		if err != nil {
-			return err
-		}
-		typ, arg := kindView, "name"
-		if verb == "run" {
-			typ, arg = kindCommand, "command"
 		}
 		if len(args) == 0 {
-			_, err := fmt.Fprintf(out, "usage: self %s <%s> [args...]\n\n%s", verb, arg, capabilityList(st, typ, viaCounts(st)))
+			_, err := fmt.Fprintf(out, "usage: self %s <%s> [args...]\n\n%s", typ.verb(), operand, capabilityList(st, typ, viaCounts(st)))
 			return err
 		}
-		name, rest := args[0], args[1:]
-		io.WriteString(os.Stderr, unfoldMissing(st, typ, name))
+		fmt.Fprint(os.Stderr, unfoldMissing(st, typ, args[0]))
 		said := &tally{w: os.Stderr}
-		var page []byte
-		if verb == "view" {
-			page, err = runViewDiag(home, st, name, said, rest...)
-		} else {
-			var evs []Event
-			evs, err = runCommand(home, st, name, rest, doorCLI+":"+name, callerClaim(), said, out)
-			for _, e := range evs {
-				page = fmt.Appendf(page, "%d\t%s\t%s\n", e.Seq, e.Name, trunc(compact(e.Payload), 160))
-			}
-		}
+		page, err := invoke(home, st, ref{typ, args[0]}, args[1:], said, out)
 		if err != nil {
-			io.WriteString(os.Stderr, unfoldFailed(st, typ, name, said.n == 0))
+			fmt.Fprint(os.Stderr, unfoldFailed(st, typ, args[0], said.n == 0))
 			return err
 		}
 		_, err = out.Write(page)
 		return err
-
-	case "learn":
-		if len(args) == 3 && args[0] == "--into" && validIntentName(args[1]) {
-			return cmdLearnFrom(home, args[2], os.Stdin, out, args[1])
-		}
-		if len(args) != 1 {
-			return fmt.Errorf("usage: self learn [--into <intent-name>] <account-dir|file|->")
-		}
-		return cmdLearnFrom(home, args[0], os.Stdin, out)
-
-	case "give":
-		if len(args) != 2 {
-			return fmt.Errorf("usage: self give <event-prefix | command/<name> | view/<name>> <dir|->")
-		}
-		return cmdGiveOut(home, args[0], args[1], out)
-
-	case "rehydrate":
-		return rehydrate(home)
-
-	case "-h", "--help":
-		_, err := io.WriteString(out, protocolLayer("core")+"\n\n"+
-			"Run `self` with no arguments to arrive: it only reads, and prints this with everything the instance holds.\n\n"+cliUsage+"\n")
-		return err
-
-	case "help":
-		_, err := io.WriteString(out, protocolDoc)
-		return err
-
-	default:
-		fmt.Fprintf(os.Stderr, "%s\n\n", cliUsage)
-		return fmt.Errorf("unknown verb %q — to make an ask, use: self prompt %q", verb, strings.Join(append([]string{verb}, args...), " "))
 	}
+}
+
+// invoke runs one capability and returns the page to print: a view's output,
+// or the events a command appended.
+func invoke(home string, st *state, r ref, args []string, said, out io.Writer) ([]byte, error) {
+	if r.Type == kindView {
+		return runView(context.Background(), home, st, r.Name, args, said)
+	}
+	events, err := runCommand(home, st, invocation{name: r.Name, args: args, via: doorCLI + ":" + r.Name, by: callerClaim(), stderr: said, shown: out})
+	var page []byte
+	for _, e := range events {
+		page = fmt.Appendf(page, "%d\t%s\t%s\n", e.Seq, e.Name, trunc(compact(e.Payload), 160))
+	}
+	return page, err
+}
+
+// tally counts what a script said on stderr, so a silent failure can be told
+// from one that explained itself.
+type tally struct {
+	w io.Writer
+	n int
+}
+
+func (t *tally) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	t.n += n
+	return n, err
 }
 
 const listedInSession = 12
 
-func writeBriefHeader(b *strings.Builder, home string, st *state, full bool) {
-	caller := cmp.Or(callerClaim(), "unnamed — set SELF_CALLER to sign what you make")
-	if full {
-		fmt.Fprintf(b, "# self — %s\n\nlog: %d events    caller: %s\nhead: %s\n", home, len(st.Events), caller, head(st.Events))
-		if anyClipped(st) {
-			b.WriteString("lines below are clipped; `self brief <name>` prints one declaration in full\n")
-		}
-	} else {
-		fmt.Fprintf(b, "# self · %s · %d events · caller %s\n\n", home, len(st.Events), caller)
-	}
-	if len(st.Events) > 0 && st.Key == nil {
-		b.WriteString("**no .secret beside this log** — no receipt can verify, so this instance has no capabilities.\n\n")
-	}
+func caller() string {
+	return cmp.Or(callerClaim(), "unnamed — set SELF_CALLER to sign what you make")
 }
 
-func writeIssues(b *strings.Builder, st *state) {
+func unkeyed(st *state) string {
+	if len(st.Events) > 0 && st.Key == nil {
+		return "**no .secret beside this log** — no receipt can verify, so this instance has no capabilities.\n\n"
+	}
+	return ""
+}
+
+// listing is every capability by name, then what is pending or refused.
+func listing(home string, st *state) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# self — %s\n\nlog: %d events    caller: %s\nhead: %s\n", home, len(st.Events), caller(), head(st.Events))
+	if slices.ContainsFunc(st.Caps, func(c *capability) bool { return strings.HasSuffix(c.Decl.summary(), "…") }) {
+		b.WriteString("lines below are clipped; `self brief <name>` prints one declaration in full\n")
+	}
+	b.WriteString(unkeyed(st))
+	counts := viaCounts(st)
+	fmt.Fprintf(&b, "\n## commands — `self run <name> [args…]`\n\n%s\n## views — `self view <name> [args…]`\n\n%s",
+		capabilityList(st, kindCommand, counts), capabilityList(st, kindView, counts))
 	if p := st.pending(); len(p) > 0 {
 		b.WriteString("\n## pending — declared, no script yet\n\n")
 		for _, c := range p {
-			fmt.Fprintf(b, "- %s (declared at seq %d)\n", c.key(), c.DeclSeq)
+			fmt.Fprintf(&b, "- %s (declared at seq %d)\n", c.key(), c.DeclSeq)
 		}
 	}
 	if len(st.Reject) > 0 {
 		b.WriteString("\n## refused — standing, until authored or retired\n\n")
 		for _, r := range st.Reject {
-			where := cmp.Or(strings.Trim(r.Type+"/"+r.Name, "/"), "(unnamed)")
-			fmt.Fprintf(b, "- %s (seq %d): %s\n", where, r.Seq, oneLine(r.Reason))
+			fmt.Fprintf(&b, "- %s (seq %d): %s\n", cmp.Or(strings.Trim(r.ref().key(), "/"), "(unnamed)"), r.Seq, oneLine(r.Reason))
 		}
 	}
-}
-
-func brief(home string, st *state) string {
-	var b strings.Builder
-	writeBriefHeader(&b, home, st, true)
-	counts := viaCounts(st)
-	fmt.Fprintf(&b, "\n## commands — `self run <name> [args…]`\n\n%s\n## views — `self view <name> [args…]`\n\n%s",
-		capabilityList(st, kindCommand, counts), capabilityList(st, kindView, counts))
-	writeIssues(&b, st)
-	b.WriteString(intentBrief(st))
-	b.WriteString("\n## where\n\n" +
-		"`events.jsonl` the log, authoritative · `cap/` installed scripts, to read · `.secret` the signing key\n" +
-		"`self view log` what happened lately\n")
 	return b.String()
 }
 
+func brief(home string, st *state) string {
+	return listing(home, st) + intentBrief(st) + "\n## where\n\n" +
+		"`events.jsonl` the log, authoritative · `cap/` installed scripts, to read · `.secret` the signing key\n" +
+		"`self view log` what happened lately\n"
+}
+
+// orientBrief is what arrival prints: the listing while it is short, and past
+// that only counts, what was used lately, and what is being neglected.
 func orientBrief(home string, st *state) string {
-	var b strings.Builder
 	last := lastUses(st)
 	if len(st.Caps) <= listedInSession {
-		writeBriefHeader(&b, home, st, true)
-		counts := viaCounts(st)
-		fmt.Fprintf(&b, "\n## commands — `self run <name> [args…]`\n\n%s\n## views — `self view <name> [args…]`\n\n%s",
-			capabilityList(st, kindCommand, counts), capabilityList(st, kindView, counts))
-		writeIssues(&b, st)
-		if u := untouchedLine(st, last); u != "" {
-			b.WriteString("\n" + u)
+		nag := untouchedLine(st, last)
+		if nag != "" {
+			nag = "\n" + nag
 		}
-		b.WriteString(intentBrief(st))
-		return b.String()
+		return listing(home, st) + nag + intentBrief(st)
 	}
-	writeBriefHeader(&b, home, st, false)
+	var b strings.Builder
+	fmt.Fprintf(&b, "# self · %s · %d events · caller %s\n\n%s", home, len(st.Events), caller(), unkeyed(st))
 	fmt.Fprintf(&b, "%d commands, %d views: `self brief` says what each is for.\n", len(st.list(kindCommand)), len(st.list(kindView)))
 	if names := lately(st, last, 10); len(names) > 0 {
 		fmt.Fprintf(&b, "Used lately: %s\n", strings.Join(names, " · "))
@@ -244,187 +279,107 @@ func orientBrief(home string, st *state) string {
 	return b.String()
 }
 
-func untouchedLine(st *state, last map[string]time.Time) string {
-	names := untouched(st, last)
-	if len(names) == 0 {
-		return ""
-	}
-	const shown = 8
-	more := ""
-	if len(names) > shown {
-		more = fmt.Sprintf(" and %d more", len(names)-shown)
-		names = names[:shown]
-	}
-	return fmt.Sprintf("Untouched for 30 days: %s%s. Rework, retire, or keep one on purpose with a capability.kept event and its reason.\n", strings.Join(names, " · "), more)
-}
-
-func wantedLine(st *state) string {
-	open := st.openIntents()
-	if len(open) == 0 {
-		return ""
-	}
-	line := fmt.Sprintf("%d wanted (`self brief intent/`)", len(open))
-	kept := map[string]time.Time{}
-	for i := range st.Events {
-		if e := &st.Events[i]; e.Name == "intent.kept" {
-			var k struct{ Name string }
-			if json.Unmarshal(e.Payload, &k) == nil && e.OccurredAt.After(kept[k.Name]) {
-				kept[k.Name] = e.OccurredAt
-			}
-		}
-	}
-	var oldest *intentItem
-	stale := 0
-	for _, w := range open {
-		at := eventAt(st, w.Seq)
-		if k := kept[w.Name]; k.After(at) {
-			at = k
-		}
-		if !at.IsZero() && time.Since(at) >= untouchedAfter {
-			stale++
-			if oldest == nil || w.Seq < oldest.Seq {
-				oldest = w
-			}
-		}
-	}
-	if stale > 0 {
-		line += fmt.Sprintf("; %d open over 30 days, oldest intent/%s. Pursue, close, or keep one with an intent.kept event and its reason", stale, oldest.Name)
-	}
-	return line + ".\n"
-}
-
-func unfoldMissing(st *state, typ, name string) string {
-	if st.cap(typ, name) != nil || st.cap(otherKind(typ), name) != nil || (typ == kindView && name == "log") {
+func unfoldMissing(st *state, typ kind, name string) string {
+	if st.cap(typ, name) != nil || st.cap(typ.other(), name) != nil || (typ == kindView && name == "log") {
 		return ""
 	}
 	return fmt.Sprintf("self: no %s %q in this log. What there is:\n\n%s\n", typ, name, capabilityList(st, typ, viaCounts(st)))
 }
 
-func unfoldFailed(st *state, typ, name string, silent bool) string {
+func unfoldFailed(st *state, typ kind, name string, silent bool) string {
 	c := st.cap(typ, name)
 	if c == nil || c.Receipt == nil {
 		return ""
 	}
 	if silent {
-		if page, err := briefOne(st, typ+"/"+name); err == nil {
-			return "\n" + page
-		}
+		return "\n" + c.detail()
 	}
 	return fmt.Sprintf("\nself: `self brief %s` — what %s is for, and what its arguments mean\n", name, c.key())
-}
-
-type tally struct {
-	w io.Writer
-	n int
-}
-
-func (t *tally) Write(p []byte) (int, error) {
-	n, err := t.w.Write(p)
-	t.n += n
-	return n, err
-}
-
-func otherKind(typ string) string {
-	if typ == kindView {
-		return kindCommand
-	}
-	return kindView
 }
 
 func briefOne(st *state, selector string) (string, error) {
 	if name, ok := strings.CutPrefix(selector, "intent/"); ok {
 		return intentDetail(st, name)
 	}
-	var found []*capability
-	if typ, name, qualified := strings.Cut(selector, "/"); qualified && (typ == kindCommand || typ == kindView) {
-		if c := st.cap(typ, name); c != nil {
-			found = append(found, c)
-		}
-	} else {
-		for _, typ := range []string{kindCommand, kindView} {
-			if c := st.cap(typ, selector); c != nil {
-				found = append(found, c)
-			}
+	refs := []ref{{kindCommand, selector}, {kindView, selector}}
+	if typ, name, ok := strings.Cut(selector, "/"); ok && (kind(typ) == kindCommand || kind(typ) == kindView) {
+		refs = []ref{{kind(typ), name}}
+	}
+	var pages []string
+	for _, r := range refs {
+		if c := st.byRef[r]; c != nil {
+			pages = append(pages, c.detail())
 		}
 	}
-	if len(found) == 0 {
+	if len(pages) == 0 {
 		return "", fmt.Errorf("no capability %q in this log — `self brief` lists what there is", selector)
 	}
-	var b strings.Builder
-	for i, c := range found {
-		if i > 0 {
-			b.WriteString("\n")
-		}
-		fmt.Fprintf(&b, "# %s\n\n%s\n", c.key(), strings.TrimSpace(c.Decl.Description))
-		if c.Decl.Resident != "" {
-			fmt.Fprintf(&b, "\nresident: %s\n", c.Decl.Resident)
-		}
-		if c.Type == kindView || len(c.Decl.Consumes) > 0 {
-			consumes := strings.Join(c.Decl.Consumes, ", ")
-			if consumes == "" {
-				consumes = "the whole log"
-			}
-			fmt.Fprintf(&b, "\nconsumes: %s\n", consumes)
-			if s := c.Decl.Brief; s != nil {
-				fmt.Fprintf(&b, "brief section: order %d, %d bytes\n", s.Order, s.budget())
-			}
-		}
-		fmt.Fprintf(&b, "declared at seq %d", c.DeclSeq)
-		if c.Receipt != nil {
-			fmt.Fprintf(&b, " · installed at seq %d", c.RcptSeq)
-		}
-		if c.Pending() {
-			b.WriteString(" · " + strings.Trim(oneLine(pendingMark(c)), "*() "))
-		}
-		b.WriteString("\n")
-		if c.Reject != nil {
-			fmt.Fprintf(&b, "refused at seq %d: %s\n", c.Reject.Seq, oneLine(c.Reject.Reason))
-		}
-	}
-	return b.String(), nil
+	return strings.Join(pages, "\n"), nil
 }
 
-func capabilityList(st *state, typ string, counts map[string]int) string {
+// detail is one declaration in full.
+func (c *capability) detail() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\n\n%s\n", c.key(), strings.TrimSpace(c.Decl.Description))
+	if c.Decl.Resident != "" {
+		fmt.Fprintf(&b, "\nresident: %s\n", c.Decl.Resident)
+	}
+	if c.Type == kindView || len(c.Decl.Consumes) > 0 {
+		fmt.Fprintf(&b, "\nconsumes: %s\n", cmp.Or(strings.Join(c.Decl.Consumes, ", "), "the whole log"))
+		if s := c.Decl.Brief; s != nil {
+			fmt.Fprintf(&b, "brief section: order %d, %d bytes\n", s.Order, s.budget())
+		}
+	}
+	fmt.Fprintf(&b, "declared at seq %d", c.DeclSeq)
+	if c.Receipt != nil {
+		fmt.Fprintf(&b, " · installed at seq %d", c.RcptSeq)
+	}
+	if c.Pending() {
+		b.WriteString(" · " + strings.Trim(oneLine(pendingMark(c)), "*() "))
+	}
+	b.WriteString("\n")
+	if c.Reject != nil {
+		fmt.Fprintf(&b, "refused at seq %d: %s\n", c.Reject.Seq, oneLine(c.Reject.Reason))
+	}
+	return b.String()
+}
+
+func capabilityList(st *state, typ kind, counts map[string]int) string {
 	var b strings.Builder
 	caps := st.list(typ)
 	for _, c := range caps {
 		fmt.Fprintf(&b, "- %s — %s%s%s\n", c.Name, c.Decl.summary(), provenance(c, counts), pendingMark(c))
 	}
-	if typ == kindView && st.cap(kindView, "log") == nil {
+	switch {
+	case typ == kindView && st.cap(kindView, "log") == nil:
 		fmt.Fprintf(&b, "- log — the last %d events; `--all` for every one (built in, shadowable)\n", builtinLogTail)
-	}
-	if len(caps) == 0 && typ == kindCommand {
-		b.WriteString(noneYet(st))
+	case typ == kindCommand && len(caps) == 0 && len(st.Events) == 0:
+		b.WriteString("nothing yet: the first one is yours to make\n")
+	case typ == kindCommand && len(caps) == 0:
+		b.WriteString("none yet\n")
 	}
 	return b.String()
 }
 
-func noneYet(st *state) string {
-	if len(st.Events) == 0 {
-		return "nothing yet: the first one is yours to make\n"
-	}
-	return "none yet\n"
-}
-
+// provenance says who installed a capability, when, and how much a command
+// has been used since.
 func provenance(c *capability, counts map[string]int) string {
 	if c.Receipt == nil {
 		return ""
 	}
-	who := c.Receipt.By
-	if who != "" && who == callerClaim() {
-		who = "you"
-	}
 	parts := []string{ago(time.Since(c.RcptAt))}
-	if who != "" {
+	if who := c.Receipt.By; who != "" {
+		if who == callerClaim() {
+			who = "you"
+		}
 		parts[0] = "by " + who + ", " + parts[0]
 	}
-	if c.Type == kindCommand {
-		n := counts[doorCLI+":"+c.Name]
-		if n == 1 {
-			parts = append(parts, "1 event since")
-		} else if n > 1 {
-			parts = append(parts, fmt.Sprintf("%d events since", n))
-		}
+	switch n := counts[doorCLI+":"+c.Name]; {
+	case c.Type != kindCommand || n == 0:
+	case n == 1:
+		parts = append(parts, "1 event since")
+	default:
+		parts = append(parts, fmt.Sprintf("%d events since", n))
 	}
 	return "  (" + strings.Join(parts, " · ") + ")"
 }
@@ -441,23 +396,27 @@ func ago(d time.Duration) string {
 	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 }
 
-func anyClipped(st *state) bool {
-	return slices.ContainsFunc(st.Caps, func(c *capability) bool { return strings.HasSuffix(c.Decl.summary(), "…") })
-}
-
 func pendingMark(c *capability) string {
-	if !c.Pending() {
+	switch {
+	case !c.Pending():
 		return ""
-	}
-	if c.Receipt != nil {
+	case c.Receipt != nil:
 		return "  *(re-declared, running the older script until re-authored)*"
 	}
 	return "  *(pending — no script yet)*"
 }
 
-func oneLine(s string) string { return cmp.Or(oneLineOrEmpty(s), "(no description)") }
+func filter[T any](items []T, keep func(T) bool) []T {
+	var out []T
+	for _, item := range items {
+		if keep(item) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
 
-func oneLineOrEmpty(s string) string { return strings.Join(strings.Fields(s), " ") }
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 func firstSentence(s string) string {
 	if i := strings.Index(s, ". "); i >= 0 {
@@ -466,29 +425,32 @@ func firstSentence(s string) string {
 	return s
 }
 
+// upTo is s cut to at most n bytes without splitting a rune.
+func upTo(s string, n int) string {
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// clip shortens s to about n bytes at a word, for prose.
 func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	cut := n
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
+	cut := upTo(s, n)
+	if sp := strings.LastIndexByte(cut, ' '); sp > n/2 {
+		cut = cut[:sp]
 	}
-	if sp := strings.LastIndexByte(s[:cut], ' '); sp > n/2 {
-		cut = sp
-	}
-	return strings.TrimRight(s[:cut], " ,;:.—-") + "…"
+	return strings.TrimRight(cut, " ,;:.—-") + "…"
 }
 
+// trunc shortens s to n bytes exactly, for data.
 func trunc(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	cut := n
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + "…"
+	return upTo(s, n) + "…"
 }
 
 func compact(raw json.RawMessage) string {

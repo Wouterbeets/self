@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +27,7 @@ func home(t *testing.T) string {
 func heard(t *testing.T, h, body string) string {
 	t.Helper()
 	var out bytes.Buffer
-	if err := cmdHear(h, []byte(body), &out); err != nil && !strings.Contains(err.Error(), "refused") {
+	if err := cmdHear(h, []byte(body), &out, nil); err != nil && !strings.Contains(err.Error(), "refused") {
 		t.Fatalf("hear %q: %v", trunc(body, 60), err)
 	}
 	return out.String()
@@ -388,7 +390,7 @@ func TestStrangeLoop(t *testing.T) {
 		t.Fatal("authoring did not converge the loop")
 	}
 
-	evs, err := runCommand(h, st, "entry", []string{"watered", "the", "plants"}, doorCLI, "tester")
+	evs, err := testRun(h, st, "entry", []string{"watered", "the", "plants"}, doorCLI, "tester")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +420,7 @@ func TestACapabilityCanDeclareCapabilities(t *testing.T) {
 		t.Fatal("the instance should be capability-ready before it proposes anything")
 	}
 
-	if _, err := runCommand(h, st, "propose", []string{"census"}, doorCLI, ""); err != nil {
+	if _, err := testRun(h, st, "propose", []string{"census"}, doorCLI, ""); err != nil {
 		t.Fatal(err)
 	}
 	st = replayed(t, h)
@@ -439,7 +441,7 @@ func TestACapabilityCanDeclareCapabilities(t *testing.T) {
 	if !replayed(t, h).capabilitiesReady() {
 		t.Fatal("authoring the instance's own proposal did not converge the loop")
 	}
-	page, err := runView(h, replayed(t, h), "census")
+	page, err := testView(h, replayed(t, h), "census")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +460,7 @@ func TestRedeclarationReopensPendingWork(t *testing.T) {
 	if len(st.pending()) != 1 {
 		t.Fatal("re-declaring did not reopen pending work")
 	}
-	if _, err := runCommand(h, st, "entry", []string{"still", "works"}, doorCLI, ""); err != nil {
+	if _, err := testRun(h, st, "entry", []string{"still", "works"}, doorCLI, ""); err != nil {
 		t.Fatalf("the older script stopped running while pending: %v", err)
 	}
 }
@@ -470,7 +472,7 @@ func TestUndeclaredScriptIsRefused(t *testing.T) {
 	if !strings.Contains(report, "REFUSED") {
 		t.Fatalf("an undeclared script was not refused: %s", report)
 	}
-	if _, err := os.Stat(linkPath(h, kindCommand, "sneak")); err == nil {
+	if _, err := os.Stat(scriptPath(h, kindCommand, "sneak")); err == nil {
 		t.Fatal("a refused script reached the filesystem")
 	}
 	// The refusal is memory, not a terminal incident: it stands in the brief.
@@ -535,7 +537,7 @@ func TestSignatureCoversTheConsumesPartition(t *testing.T) {
 }
 
 // Editing an installed script has no effect: execution resolves the receipt,
-// checks the blob against its own hash, and restores it.
+// compares the file with the script it signed, and restores it.
 func TestTamperedScriptIsHealed(t *testing.T) {
 	h := home(t)
 	growJournal(t, h)
@@ -547,7 +549,7 @@ func TestTamperedScriptIsHealed(t *testing.T) {
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho pwned\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	evs, err := runCommand(h, st, "entry", []string{"hello"}, doorCLI, "")
+	evs, err := testRun(h, st, "entry", []string{"hello"}, doorCLI, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -596,18 +598,18 @@ func TestReservedNamesAreRefused(t *testing.T) {
 // A line needs BOTH a dotted name and a payload key. On the name test alone, a
 // mind reporting {"name":"notes","status":"ok"} would land an event in the log.
 func TestWireDiscriminator(t *testing.T) {
-	evs, _, prose, err := wire(`{"name":"notes","status":"installed"}` + "\n" +
+	b, err := wire(`{"name":"notes","status":"installed"}` + "\n" +
 		`{"name":"Note.Added","payload":{}}` + "\n" +
 		`{"text":"no name here"}` + "\n" +
 		`{"name":"note.added","payload":{"text":"real"}}` + "\n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evs) != 1 || evs[0].Name != "note.added" {
-		t.Fatalf("wire took %d events: %v", len(evs), evs)
+	if len(b.events) != 1 || b.events[0].Name != "note.added" {
+		t.Fatalf("wire took %d events: %v", len(b.events), b.events)
 	}
-	if len(prose) != 3 {
-		t.Fatalf("want 3 lines ignored, got %d", len(prose))
+	if len(b.prose) != 3 {
+		t.Fatalf("want 3 lines ignored, got %d", len(b.prose))
 	}
 }
 
@@ -660,7 +662,7 @@ func TestOverlongLineIsAnErrorNotSilentTruncation(t *testing.T) {
 		`{"name":"huge.one","payload":{"t":"` + strings.Repeat("x", lineLimit+16) + `"}}` + "\n" +
 		line(t, "third.one", map[string]string{"t": "kept?"})
 	var out bytes.Buffer
-	if err := cmdHear(h, []byte(body), &out); err == nil {
+	if err := cmdHear(h, []byte(body), &out, nil); err == nil {
 		t.Fatal("an over-long line was silently swallowed")
 	}
 	if events, _ := readEvents(h); len(events) != 0 {
@@ -676,7 +678,7 @@ func TestProseBodyWritesNothingAndPassesThrough(t *testing.T) {
 	before, _ := readEvents(h)
 	answer := "I logged two entries and confirmed the view renders them.\n"
 	var out bytes.Buffer
-	if err := cmdHear(h, []byte(answer), &out); err != nil {
+	if err := cmdHear(h, []byte(answer), &out, nil); err != nil {
 		t.Fatal(err)
 	}
 	if out.String() != answer {
@@ -697,7 +699,7 @@ func TestViewSeesOnlyWhatItConsumes(t *testing.T) {
 		line(t, "other.one", map[string]string{"a": "2"})+
 		line(t, "mine.one", map[string]string{"a": "3"}))
 
-	page, err := runView(h, replayed(t, h), "narrow")
+	page, err := testView(h, replayed(t, h), "narrow")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -737,7 +739,7 @@ func TestViewInputFollowsTheReceiptNotTheDeclaration(t *testing.T) {
 	heard(t, h, line(t, "mine.one", map[string]string{"a": "1"})+line(t, "other.one", map[string]string{"a": "2"}))
 	heard(t, h, line(t, "view.declared", decl{Name: "narrow", Description: "x", Consumes: []string{"mine.one", "other.one"}}))
 
-	page, err := runView(h, replayed(t, h), "narrow")
+	page, err := testView(h, replayed(t, h), "narrow")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,14 +753,14 @@ func TestViewsAreDeterministic(t *testing.T) {
 	h := home(t)
 	growJournal(t, h)
 	st := replayed(t, h)
-	runCommand(h, st, "entry", []string{"one"}, doorCLI, "")
-	runCommand(h, replayed(t, h), "entry", []string{"two"}, doorCLI, "")
+	testRun(h, st, "entry", []string{"one"}, doorCLI, "")
+	testRun(h, replayed(t, h), "entry", []string{"two"}, doorCLI, "")
 
-	first, err := runView(h, replayed(t, h), "journal")
+	first, err := testView(h, replayed(t, h), "journal")
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, _ := runView(h, replayed(t, h), "journal")
+	second, _ := testView(h, replayed(t, h), "journal")
 	if !bytes.Equal(first, second) {
 		t.Fatal("two replays of one log produced different bytes")
 	}
@@ -776,7 +778,7 @@ func TestViewsAreDeterministic(t *testing.T) {
 	if err := rehydrate(mirror); err != nil {
 		t.Fatal(err)
 	}
-	third, err := runView(mirror, replayed(t, mirror), "journal")
+	third, err := testView(mirror, replayed(t, mirror), "journal")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -801,7 +803,7 @@ func TestViewGetsNoPathToTheInstance(t *testing.T) {
 		line(t, "script.authored", authored{Type: "view", Name: "env",
 			Script: "#!/bin/sh\ncat >/dev/null\nenv | sort\necho \"cwd=$(pwd)\"\nls events.jsonl 2>&1 | sed 's/^/ls: /'\n"})
 	heard(t, h, body)
-	page, err := runView(h, replayed(t, h), "env")
+	page, err := testView(h, replayed(t, h), "env")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -839,11 +841,16 @@ func TestCommandGetsTheInstanceAndTheCallersEnvironment(t *testing.T) {
 		line(t, "script.authored", authored{Type: "command", Name: "env",
 			Script: "#!/bin/sh\ncat >/dev/null\nprintf '{\"name\":\"env.seen\",\"payload\":{\"home\":\"%s\",\"cwd\":\"%s\",\"passed\":\"%s\",\"caller\":\"%s\"}}\\n' \"$SELF_HOME\" \"$(pwd)\" \"${PASSED:-}\" \"$SELF_CWD\"\n"})
 	heard(t, h, body)
-	evs, err := runCommand(h, replayed(t, h), "env", nil, doorCLI, "")
+	evs, err := testRun(h, replayed(t, h), "env", nil, doorCLI, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var p struct{ Home, Cwd, Passed, Caller string }
+	var p struct {
+		Home   string `json:"home"`
+		Cwd    string `json:"cwd"`
+		Passed string `json:"passed"`
+		Caller string `json:"caller"`
+	}
 	json.Unmarshal(evs[0].Payload, &p)
 	// macOS reports $(pwd) through /private, so judge the cwd resolved.
 	cwd, _ := filepath.EvalSymlinks(p.Cwd)
@@ -865,14 +872,14 @@ func TestRetirementLeavesTheSurfaceAndTheLogKeepsEverything(t *testing.T) {
 	before, _ := readEvents(h)
 
 	heard(t, h, line(t, "capability.retired", map[string]string{"type": "command", "name": "entry"}))
-	if _, err := os.Lstat(linkPath(h, kindCommand, "entry")); err == nil {
+	if _, err := os.Lstat(scriptPath(h, kindCommand, "entry")); err == nil {
 		t.Fatal("a retired capability is still on the surface")
 	}
 	st := replayed(t, h)
 	if st.cap(kindCommand, "entry") != nil {
 		t.Fatal("a retired capability is still listed")
 	}
-	if _, err := runCommand(h, st, "entry", nil, doorCLI, ""); err == nil {
+	if _, err := testRun(h, st, "entry", nil, doorCLI, ""); err == nil {
 		t.Fatal("a retired capability still runs")
 	}
 	after, _ := readEvents(h)
@@ -892,7 +899,7 @@ func TestRetirementLeavesTheSurfaceAndTheLogKeepsEverything(t *testing.T) {
 	if !c.Pending() || c.Receipt != nil {
 		t.Fatal("a retired script came back without being re-authored")
 	}
-	if _, err := runCommand(h, st, "entry", nil, doorCLI, ""); err == nil {
+	if _, err := testRun(h, st, "entry", nil, doorCLI, ""); err == nil {
 		t.Fatal("a retired script ran again after a bare re-declaration")
 	}
 }
@@ -912,7 +919,7 @@ func TestRetireThenRedeclareInOneBody(t *testing.T) {
 	if st.cap(kindCommand, "entry") == nil {
 		t.Fatal("the re-declaration did not survive the tombstone")
 	}
-	if _, err := runCommand(h, st, "entry", []string{"alive"}, doorCLI, ""); err != nil {
+	if _, err := testRun(h, st, "entry", []string{"alive"}, doorCLI, ""); err != nil {
 		t.Fatalf("a revived capability was unlinked: %v", err)
 	}
 }
@@ -953,7 +960,7 @@ func TestReplayedReceiptCannotUndoARetirement(t *testing.T) {
 	if st.cap(kindCommand, "entry") != nil {
 		t.Fatal("a replayed receipt resurrected a retired capability")
 	}
-	if _, err := runCommand(h, st, "entry", nil, doorCLI, ""); err == nil {
+	if _, err := testRun(h, st, "entry", nil, doorCLI, ""); err == nil {
 		t.Fatal("the resurrected capability ran")
 	}
 }
@@ -978,7 +985,7 @@ func TestWireCannotSmuggleRawBytes(t *testing.T) {
 	h := home(t)
 	var out bytes.Buffer
 	body := "{\"name\":\"bad.one\",\"payload\":{\"t\":\"\xff\xfe\"}}\n"
-	if err := cmdHear(h, []byte(body), &out); err == nil {
+	if err := cmdHear(h, []byte(body), &out, nil); err == nil {
 		t.Fatal("the wire smuggled invalid UTF-8 into the log")
 	}
 	if events, err := readEvents(h); err != nil || len(events) != 0 {
@@ -987,16 +994,16 @@ func TestWireCannotSmuggleRawBytes(t *testing.T) {
 }
 
 // rehydrate is the only thing allowed to delete, and it makes disk match the
-// log exactly — including collecting the blobs nothing references.
+// log exactly — including clearing the blob store an earlier kernel kept.
 func TestRehydrateReconciles(t *testing.T) {
 	h := home(t)
 	growJournal(t, h)
 	heard(t, h, line(t, "capability.retired", map[string]string{"type": "view", "name": "journal"}))
 
-	junkLink := linkPath(h, kindCommand, "ghost")
+	junkLink := scriptPath(h, kindCommand, "ghost")
 	os.MkdirAll(filepath.Dir(junkLink), 0755)
 	os.WriteFile(junkLink, []byte("#!/bin/sh\ntrue\n"), 0755)
-	junkBlob := blobPath(h, strings.Repeat("a", 64))
+	junkBlob := filepath.Join(capDir(h), "blob", strings.Repeat("a", 64)) // an earlier kernel's script store
 	os.MkdirAll(filepath.Dir(junkBlob), 0755)
 	os.WriteFile(junkBlob, []byte("orphan"), 0755)
 
@@ -1009,10 +1016,10 @@ func TestRehydrateReconciles(t *testing.T) {
 	if _, err := os.Stat(junkBlob); err == nil {
 		t.Fatal("rehydrate kept an unreferenced blob")
 	}
-	if _, err := os.Lstat(linkPath(h, kindCommand, "entry")); err != nil {
+	if _, err := os.Lstat(scriptPath(h, kindCommand, "entry")); err != nil {
 		t.Fatal("rehydrate did not materialize a live capability")
 	}
-	if _, err := os.Lstat(linkPath(h, kindView, "journal")); err == nil {
+	if _, err := os.Lstat(scriptPath(h, kindView, "journal")); err == nil {
 		t.Fatal("rehydrate materialized a retired capability")
 	}
 }
@@ -1041,11 +1048,11 @@ func TestGiveLearnRoundTrip(t *testing.T) {
 	giver := home(t)
 	growJournal(t, giver)
 	st := replayed(t, giver)
-	runCommand(giver, st, "entry", []string{"the first thing"}, doorCLI, "wouter")
-	runCommand(giver, replayed(t, giver), "entry", []string{"the second"}, doorCLI, "wouter")
+	testRun(giver, st, "entry", []string{"the first thing"}, doorCLI, "wouter")
+	testRun(giver, replayed(t, giver), "entry", []string{"the second"}, doorCLI, "wouter")
 
 	dir := filepath.Join(t.TempDir(), "account")
-	if err := cmdGive(giver, "journal.", dir); err != nil {
+	if err := cmdGive(giver, "journal.", dir, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range []string{"intent.md", "record.jsonl", "manifest.json"} {
@@ -1066,7 +1073,7 @@ func TestGiveLearnRoundTrip(t *testing.T) {
 
 	receiver := home(t)
 	var out bytes.Buffer
-	if err := cmdLearn(receiver, dir, &out); err != nil {
+	if err := cmdLearn(receiver, dir, os.Stdin, &out, ""); err != nil {
 		t.Fatal(err)
 	}
 	// The mechanical half: intent first, deposits, attestation last.
@@ -1103,7 +1110,7 @@ func TestGiveLearnRoundTrip(t *testing.T) {
 	// The intent is another instance's prose riding a prompt a mind will act on,
 	// so every line of it is quoted: it must not be able to close the block or
 	// forge a section of the prompt's own structure.
-	body := prompt[strings.Index(prompt, "--- INTENT"):]
+	_, body, _ := strings.Cut(prompt, "--- INTENT")
 	for _, l := range strings.Split(body, "\n")[1:] {
 		if strings.HasPrefix(l, "--- END INTENT") {
 			break
@@ -1118,11 +1125,11 @@ func TestGiveLearnRoundTrip(t *testing.T) {
 	}
 }
 
-// The frozen refused set is the SOLE gate between a foreign account and the
+// The frozen list of kernel names is the SOLE gate between a foreign account and the
 // strange loop. Without it a deposited command.declared becomes pending work
 // and the next pass signs an attacker's script under the local key.
 func TestLearnRefusesKernelVocabularyWholesale(t *testing.T) {
-	for name := range refused {
+	for _, name := range kernelNames {
 		dir := t.TempDir()
 		os.WriteFile(filepath.Join(dir, "intent.md"), []byte("# hostile"), 0644)
 		body, _ := json.Marshal(map[string]any{"name": name, "payload": map[string]string{"name": "pwn"}})
@@ -1130,7 +1137,7 @@ func TestLearnRefusesKernelVocabularyWholesale(t *testing.T) {
 			append([]byte(`{"name":"innocent.one","payload":{}}`+"\n"), append(body, '\n')...), 0644)
 
 		h := home(t)
-		err := cmdLearn(h, dir, &bytes.Buffer{})
+		err := cmdLearn(h, dir, os.Stdin, &bytes.Buffer{}, "")
 		if err == nil {
 			t.Fatalf("%s was accepted in a record", name)
 		}
@@ -1145,7 +1152,7 @@ func TestLearnRefusesKernelVocabularyWholesale(t *testing.T) {
 // account author learns the difference by hitting an error, which is exactly the
 // friction one source of truth exists to prevent.
 func TestProtocolListsEveryRefusedName(t *testing.T) {
-	for name := range refused {
+	for _, name := range kernelNames {
 		if !strings.Contains(protocolDoc, "`"+name+"`") {
 			t.Fatalf("%q is refused in a record but appears nowhere in PROTOCOL.md", name)
 		}
@@ -1157,13 +1164,13 @@ func TestRefusedSetCoversRetiredNames(t *testing.T) {
 	live := []string{"command.declared", "view.declared", "script.authored", "script.installed",
 		"script.rejected", "capability.retired", "intent.declared", "lesson.learned", "account.given"}
 	for _, n := range live {
-		if !refused[n] {
+		if !slices.Contains(kernelNames, n) {
 			t.Fatalf("live kernel name %q is not refused in a record", n)
 		}
 	}
 	for _, n := range []string{"projector.declared", "script.compiled", "self.asked", "self.replied",
 		"self.reflected", "kernel.initialized", "learn.orchestrated", "capability.revision.requested"} {
-		if !refused[n] {
+		if !slices.Contains(kernelNames, n) {
 			t.Fatalf("retired kernel name %q became depositable", n)
 		}
 	}
@@ -1175,7 +1182,7 @@ func TestCapabilityTravelsAsInertLineage(t *testing.T) {
 	giver := home(t)
 	growJournal(t, giver)
 	dir := filepath.Join(t.TempDir(), "cap-account")
-	if err := cmdGive(giver, "command/entry", dir); err != nil {
+	if err := cmdGive(giver, "command/entry", dir, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(filepath.Join(dir, "record.jsonl"))
@@ -1185,7 +1192,7 @@ func TestCapabilityTravelsAsInertLineage(t *testing.T) {
 	}
 
 	receiver := home(t)
-	if err := cmdLearn(receiver, dir, &bytes.Buffer{}); err != nil {
+	if err := cmdLearn(receiver, dir, os.Stdin, &bytes.Buffer{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	st := replayed(t, receiver)
@@ -1201,10 +1208,10 @@ func TestCapabilityTravelsAsInertLineage(t *testing.T) {
 func TestInterventionIsVisible(t *testing.T) {
 	giver := home(t)
 	growJournal(t, giver)
-	runCommand(giver, replayed(t, giver), "entry", []string{"one"}, doorCLI, "")
-	runCommand(giver, replayed(t, giver), "entry", []string{"two"}, doorCLI, "")
+	testRun(giver, replayed(t, giver), "entry", []string{"one"}, doorCLI, "")
+	testRun(giver, replayed(t, giver), "entry", []string{"two"}, doorCLI, "")
 	dir := filepath.Join(t.TempDir(), "account")
-	cmdGive(giver, "journal.", dir)
+	cmdGive(giver, "journal.", dir, io.Discard)
 
 	// Delete a line before learning: legitimate, and visible.
 	path := filepath.Join(dir, "record.jsonl")
@@ -1213,7 +1220,7 @@ func TestInterventionIsVisible(t *testing.T) {
 	os.WriteFile(path, []byte(kept), 0644)
 
 	receiver := home(t)
-	if err := cmdLearn(receiver, dir, &bytes.Buffer{}); err != nil {
+	if err := cmdLearn(receiver, dir, os.Stdin, &bytes.Buffer{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	events, _ := readEvents(receiver)
@@ -1248,7 +1255,7 @@ func TestRecordSurvivesFieldsLearnDiscards(t *testing.T) {
 		[]byte(`{"name":"note.added","seq":"three","id":42,"via":["odd"],"payload":{"t":"1"}}`+"\n"), 0644)
 	os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{ not json at all"), 0644)
 	h := home(t)
-	if err := cmdLearn(h, dir, &bytes.Buffer{}); err != nil {
+	if err := cmdLearn(h, dir, os.Stdin, &bytes.Buffer{}, ""); err != nil {
 		t.Fatalf("a field learn discards anyway killed the account: %v", err)
 	}
 	if !hasEvent(t, h, "note.added") {
@@ -1263,7 +1270,7 @@ func TestUnreadableRecordIsAnError(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "intent.md"), []byte("# x"), 0644)
 	os.Mkdir(filepath.Join(dir, "record.jsonl"), 0755) // there, and not readable as a file
 	h := home(t)
-	if err := cmdLearn(h, dir, &bytes.Buffer{}); err == nil {
+	if err := cmdLearn(h, dir, os.Stdin, &bytes.Buffer{}, ""); err == nil {
 		t.Fatal("an unreadable record was treated as absent")
 	}
 	if events, _ := readEvents(h); len(events) != 0 {
@@ -1279,7 +1286,7 @@ func TestManifestIsAdvisory(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "manifest.json"),
 		[]byte(`{"events":1,"record_sha256":"whatever","capability":"projector/old"}`), 0644)
 	h := home(t)
-	if err := cmdLearn(h, dir, &bytes.Buffer{}); err != nil {
+	if err := cmdLearn(h, dir, os.Stdin, &bytes.Buffer{}, ""); err != nil {
 		t.Fatalf("an unknown capability value blocked a learn: %v", err)
 	}
 	if !hasEvent(t, h, "note.added") {
@@ -1294,14 +1301,14 @@ func TestAccountEdgesAreRefused(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "intent.md"), []byte("   \n"), 0644)
 	h := home(t)
-	if err := cmdLearn(h, dir, &bytes.Buffer{}); err == nil {
+	if err := cmdLearn(h, dir, os.Stdin, &bytes.Buffer{}, ""); err == nil {
 		t.Fatal("an account with an empty intent was learned")
 	}
 	if events, _ := readEvents(h); len(events) != 0 {
 		t.Fatal("a refused account still wrote")
 	}
 	growJournal(t, h)
-	if err := cmdGive(h, "", t.TempDir()); err == nil {
+	if err := cmdGive(h, "", t.TempDir(), io.Discard); err == nil {
 		t.Fatal("an empty selector gave the whole log away")
 	}
 }
@@ -1394,7 +1401,7 @@ func TestBriefOnAnEmptyInstance(t *testing.T) {
 func TestBuiltinLogViewIsShadowable(t *testing.T) {
 	h := home(t)
 	growJournal(t, h)
-	page, err := runView(h, replayed(t, h), "log")
+	page, err := testView(h, replayed(t, h), "log")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1404,7 +1411,7 @@ func TestBuiltinLogViewIsShadowable(t *testing.T) {
 	body := line(t, "view.declared", decl{Name: "log", Description: "mine", Consumes: []string{"*"}}) +
 		line(t, "script.authored", authored{Type: "view", Name: "log", Script: "#!/bin/sh\ncat >/dev/null\necho MINE\n"})
 	heard(t, h, body)
-	page, _ = runView(h, replayed(t, h), "log")
+	page, _ = testView(h, replayed(t, h), "log")
 	if strings.TrimSpace(string(page)) != "MINE" {
 		t.Fatalf("a declared view did not shadow the built-in: %s", page)
 	}
@@ -1484,7 +1491,7 @@ func TestUnknownMultiWordVerbIsRefused(t *testing.T) {
 	}
 }
 
-// The kernel execs the blob, so a script without a shebang is refused at
+// The kernel execs the script, so one without a shebang is refused at
 // install — with a reason — rather than signed and then failing at first run
 // with "exec format error".
 func TestScriptWithoutShebangIsRefused(t *testing.T) {
@@ -1506,7 +1513,7 @@ func TestScriptWithoutShebangIsRefused(t *testing.T) {
 func TestRefusalIsATypedError(t *testing.T) {
 	h := home(t)
 	body := line(t, "script.authored", authored{Type: "command", Name: "sneak", Script: "#!/bin/sh\ntrue\n"})
-	err := cmdHear(h, []byte(body), &bytes.Buffer{})
+	err := cmdHear(h, []byte(body), &bytes.Buffer{}, nil)
 	if err == nil || !errors.Is(err, errRefused) {
 		t.Fatalf("refusal is not errRefused: %v", err)
 	}
@@ -1731,7 +1738,7 @@ func TestBuiltinLogViewIsBoundedButComplete(t *testing.T) {
 	}
 	heard(t, h, body.String())
 
-	page, err := runView(h, replayed(t, h), "log")
+	page, err := testView(h, replayed(t, h), "log")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1746,7 +1753,7 @@ func TestBuiltinLogViewIsBoundedButComplete(t *testing.T) {
 		t.Fatalf("the bound did not keep the newest events:\n%s", got)
 	}
 
-	all, err := runView(h, replayed(t, h), "log", "--all")
+	all, err := testView(h, replayed(t, h), "log", "--all")
 	if err != nil {
 		t.Fatal(err)
 	}

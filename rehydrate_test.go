@@ -6,25 +6,59 @@ import (
 	"testing"
 )
 
-func TestRehydrateProtectsLiveBlobWhenLinkFails(t *testing.T) {
+func TestRehydrateReportsAScriptItCannotWrite(t *testing.T) {
 	h := home(t)
 	growJournal(t, h)
-	link := linkPath(h, kindCommand, "entry")
-	blob, err := filepath.EvalSymlinks(link)
-	if err != nil {
+	script := scriptPath(h, kindCommand, "entry")
+	if err := os.Remove(script); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(link); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(link, 0755); err != nil {
+	if err := os.Mkdir(script, 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := rehydrate(h); err == nil {
-		t.Fatal("reconstruction claimed success with an unreplaceable link")
+		t.Fatal("reconstruction claimed success with an unreplaceable script")
 	}
-	if _, err := os.Stat(blob); err != nil {
-		t.Fatalf("failed link installation cost the live blob: %v", err)
+	if _, err := os.Stat(scriptPath(h, kindView, "journal")); err != nil {
+		t.Fatalf("one failed installation cost another capability: %v", err)
+	}
+}
+
+// An earlier kernel kept script bytes under cap/blob and made each run file a
+// symlink into it. The next use turns the link into the script itself.
+func TestLegacySymlinkedScriptBecomesAFile(t *testing.T) {
+	h := home(t)
+	growJournal(t, h)
+	script := scriptPath(h, kindCommand, "entry")
+	want, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := filepath.Join(capDir(h), "blob", "0123")
+	if err := os.MkdirAll(filepath.Dir(blob), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(script, blob); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(blob, script); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testRun(h, replayed(t, h), "entry", []string{"still", "works"}, doorCLI, ""); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(script)
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("the script is still not a plain file: %v %v", info, err)
+	}
+	if got, _ := os.ReadFile(script); string(got) != string(want) {
+		t.Fatalf("the script changed in the move: %q", got)
+	}
+	if err := rehydrate(h); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Dir(blob)); !os.IsNotExist(err) {
+		t.Fatalf("rehydrate left the old blob store: %v", err)
 	}
 }
 
@@ -34,7 +68,7 @@ func TestRehydrateReportsCleanupFailure(t *testing.T) {
 	}
 	h := home(t)
 	growJournal(t, h)
-	parent := filepath.Join(capDir(h), kindCommand)
+	parent := filepath.Join(capDir(h), string(kindCommand))
 	stale := filepath.Join(parent, "stale")
 	if err := os.WriteFile(stale, []byte("stale"), 0644); err != nil {
 		t.Fatal(err)
@@ -59,7 +93,7 @@ func TestRehydrateDoesNotFollowStaleSymlink(t *testing.T) {
 	if err := os.WriteFile(file, []byte("outside the instance"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(blobDir(h), "stale")
+	link := filepath.Join(capDir(h), string(kindCommand), "stale")
 	if err := os.Symlink(outside, link); err != nil {
 		t.Fatal(err)
 	}

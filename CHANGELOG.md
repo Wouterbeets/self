@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased — the same kernel, restructured
+
+No verb, flag, event or message changes. What changed is underneath:
+
+- **One script store**: an installed script is the plain file
+  `cap/<type>/<name>/run`. The `cap/blob/<sha256>` store and its symlinks are
+  gone; a symlink left by an earlier kernel becomes the file on its next use,
+  and `self rehydrate` clears the old blob directory.
+- **Typed kinds and closed sets**: capability kinds, intent outcomes and the
+  `self give` selector are types with every case named, not strings compared
+  in place. Kernel payloads are structs, not maps.
+- **Tables for dispatch**: CLI verbs, `self make` flags and replay handlers are
+  tables, so adding one is a line and not a branch.
+- **One tail reader**: appending and watching read the end of the log through
+  the same scanner; the three near-copies are gone.
+- **A lint gate**: `make lint` runs golangci-lint with `.golangci.yml`:
+  function size and complexity limits, exhaustive switches, checked errors and
+  type assertions, and no suppression without a reason. CI runs it.
+
 ## v1.4.0 — a smaller kernel, and a cleaner brief
 
 The kernel drops everything that belongs outside it and simplifies how the brief

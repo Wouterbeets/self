@@ -12,11 +12,11 @@ import (
 func TestGiveLearnPipeRoundTrip(t *testing.T) {
 	giver := home(t)
 	growJournal(t, giver)
-	runCommand(giver, replayed(t, giver), "entry", []string{"first note"}, doorCLI, "wouter")
-	runCommand(giver, replayed(t, giver), "entry", []string{"second note"}, doorCLI, "wouter")
+	testRun(giver, replayed(t, giver), "entry", []string{"first note"}, doorCLI, "wouter")
+	testRun(giver, replayed(t, giver), "entry", []string{"second note"}, doorCLI, "wouter")
 
 	var wire bytes.Buffer
-	if err := cmdGiveOut(giver, "journal.", "-", &wire); err != nil {
+	if err := cmdGive(giver, "journal.", "-", &wire); err != nil {
 		t.Fatalf("give to stdout: %v", err)
 	}
 	var parsed wireAccount
@@ -29,7 +29,7 @@ func TestGiveLearnPipeRoundTrip(t *testing.T) {
 
 	receiver := home(t)
 	var out1 bytes.Buffer
-	if err := cmdLearnFrom(receiver, "-", bytes.NewReader(wire.Bytes()), &out1); err != nil {
+	if err := cmdLearn(receiver, "-", bytes.NewReader(wire.Bytes()), &out1, ""); err != nil {
 		t.Fatalf("learn from stdin: %v", err)
 	}
 	if strings.Contains(out1.String(), "-/record.jsonl") {
@@ -45,7 +45,7 @@ func TestGiveLearnPipeRoundTrip(t *testing.T) {
 
 	// Repeating the identical piped delivery is idempotent.
 	var out2 bytes.Buffer
-	if err := cmdLearnFrom(receiver, "-", bytes.NewReader(wire.Bytes()), &out2); err != nil {
+	if err := cmdLearn(receiver, "-", bytes.NewReader(wire.Bytes()), &out2, ""); err != nil {
 		t.Fatalf("repeat learn from stdin: %v", err)
 	}
 	events2, _ := readEvents(receiver)
@@ -59,12 +59,12 @@ func TestGiveCapabilityPipePreservesLineage(t *testing.T) {
 	growJournal(t, giver)
 
 	var wire bytes.Buffer
-	if err := cmdGiveOut(giver, "command/entry", "-", &wire); err != nil {
+	if err := cmdGive(giver, "command/entry", "-", &wire); err != nil {
 		t.Fatalf("give capability to stdout: %v", err)
 	}
 	receiver := home(t)
 	var out bytes.Buffer
-	if err := cmdLearnFrom(receiver, "-", bytes.NewReader(wire.Bytes()), &out); err != nil {
+	if err := cmdLearn(receiver, "-", bytes.NewReader(wire.Bytes()), &out, ""); err != nil {
 		t.Fatalf("learn piped capability: %v", err)
 	}
 	if !hasEvent(t, receiver, "lineage.command.declared") || !hasEvent(t, receiver, "lineage.script.installed") {
@@ -83,7 +83,7 @@ func TestLearnJSONFileAndRefusesKernelVocabulary(t *testing.T) {
 	}
 	receiver := home(t)
 	var out bytes.Buffer
-	if err := cmdLearnFrom(receiver, p, strings.NewReader(""), &out); err != nil {
+	if err := cmdLearn(receiver, p, strings.NewReader(""), &out, ""); err != nil {
 		t.Fatalf("learn json file: %v", err)
 	}
 	events, _ := readEvents(receiver)
@@ -94,7 +94,7 @@ func TestLearnJSONFileAndRefusesKernelVocabulary(t *testing.T) {
 	// Raw kernel vocabulary in JSON record is still refused wholesale.
 	bad := `{"name":"bad","intent":"x","record":[{"name":"command.declared","payload":{"name":"evil"}}]}`
 	receiver2 := home(t)
-	if err := cmdLearnFrom(receiver2, "-", strings.NewReader(bad), &bytes.Buffer{}); err == nil {
+	if err := cmdLearn(receiver2, "-", strings.NewReader(bad), &bytes.Buffer{}, ""); err == nil {
 		t.Fatalf("expected raw kernel vocabulary in json record to be refused")
 	}
 	if evs, _ := readEvents(receiver2); len(evs) != 0 {

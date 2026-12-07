@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Intent describes a desired outcome, not an execution type. Closing it records a mind's
@@ -15,13 +16,27 @@ type intentItem struct {
 	Summary     string         `json:"summary,omitempty"`
 	Description string         `json:"description"`
 	Seq         int            `json:"-"`
+	At          time.Time      `json:"-"` // when it was last declared, or kept on purpose
 	Closure     *intentClosure `json:"-"`
 }
 
+// resolution is how an intent ended.
+type resolution string
+
+const (
+	completed resolution = "completed"
+	dropped   resolution = "dropped"
+)
+
 type intentClosure struct {
-	Name    string `json:"name"`
-	Outcome string `json:"outcome"`
-	Reason  string `json:"reason"`
+	Name    string     `json:"name"`
+	Outcome resolution `json:"outcome"`
+	Reason  string     `json:"reason"`
+}
+
+// named is the payload of an event that only points at something by name.
+type named struct {
+	Name string `json:"name"`
 }
 
 var intentName = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,200}$`)
@@ -41,42 +56,50 @@ func (st *state) intent(name string) *intentItem {
 	return nil
 }
 
-func (st *state) applyIntent(e Event) {
-	// Defense in depth: imported testimony must not open or close local work.
-	if strings.HasPrefix(e.Via, doorLearn) {
-		return
-	}
-	switch e.Name {
-	case "intent.declared":
-		var w intentItem
-		if json.Unmarshal(e.Payload, &w) != nil || !validIntentName(w.Name) || strings.TrimSpace(w.Description) == "" {
-			return
-		}
-		w.Seq = e.Seq
-		if old := st.intent(w.Name); old != nil {
-			*old = w
-		} else {
-			st.Intents = append(st.Intents, &w)
-		}
-	case "intent.closed":
-		var c intentClosure
-		if json.Unmarshal(e.Payload, &c) != nil || strings.TrimSpace(c.Reason) == "" || (c.Outcome != "completed" && c.Outcome != "dropped") {
-			return
-		}
-		if w := st.intent(c.Name); w != nil {
-			w.Closure = &c
+// local keeps imported testimony from opening or closing local work.
+func local(replay func(*state, Event)) func(*state, Event) {
+	return func(st *state, e Event) {
+		if !strings.HasPrefix(e.Via, doorLearn) {
+			replay(st, e)
 		}
 	}
 }
 
-func (st *state) openIntents() []*intentItem {
-	var open []*intentItem
-	for _, w := range st.Intents {
-		if w.Closure == nil {
-			open = append(open, w)
-		}
+func (st *state) declareIntent(e Event) {
+	var w intentItem
+	if json.Unmarshal(e.Payload, &w) != nil || !validIntentName(w.Name) || strings.TrimSpace(w.Description) == "" {
+		return
 	}
-	return open
+	w.Seq, w.At = e.Seq, e.OccurredAt
+	if old := st.intent(w.Name); old != nil {
+		*old = w
+	} else {
+		st.Intents = append(st.Intents, &w)
+	}
+}
+
+func (st *state) closeIntent(e Event) {
+	var c intentClosure
+	if json.Unmarshal(e.Payload, &c) != nil || strings.TrimSpace(c.Reason) == "" || (c.Outcome != completed && c.Outcome != dropped) {
+		return
+	}
+	if w := st.intent(c.Name); w != nil {
+		w.Closure = &c
+	}
+}
+
+func (st *state) keepIntent(e Event) {
+	var k named
+	if json.Unmarshal(e.Payload, &k) != nil {
+		return
+	}
+	if w := st.intent(k.Name); w != nil && e.OccurredAt.After(w.At) {
+		w.At = e.OccurredAt
+	}
+}
+
+func (st *state) openIntents() []*intentItem {
+	return filter(st.Intents, func(w *intentItem) bool { return w.Closure == nil })
 }
 
 func intentIndex(items []*intentItem) string {
@@ -113,9 +136,7 @@ func intentDetail(st *state, name string) (string, error) {
 	}
 	text := fmt.Sprintf("# intent/%s\n\n%s\n\ndeclared at seq %d", w.Name, w.Description, w.Seq)
 	if w.Closure == nil {
-		text += " · open\n"
-	} else {
-		text += fmt.Sprintf(" · %s\n\n%s\n", w.Closure.Outcome, w.Closure.Reason)
+		return text + " · open\n", nil
 	}
-	return text, nil
+	return text + fmt.Sprintf(" · %s\n\n%s\n", w.Closure.Outcome, w.Closure.Reason), nil
 }

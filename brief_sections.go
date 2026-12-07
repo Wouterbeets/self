@@ -1,11 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,49 +29,25 @@ const (
 )
 
 func (s briefSpec) budget() int {
-	switch {
-	case s.Bytes <= 0:
+	if s.Bytes <= 0 {
 		return sectionBytes
-	case s.Bytes > sectionBytesMax:
-		return sectionBytesMax
 	}
-	return s.Bytes
-}
-
-func sectionViews(st *state) []*capability {
-	var out []*capability
-	for _, c := range st.list(kindView) {
-		if c.Decl.Brief != nil && c.Receipt != nil {
-			out = append(out, c)
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if a, b := out[i].Decl.Brief.Order, out[j].Decl.Brief.Order; a != b {
-			return a < b
-		}
-		return out[i].Name < out[j].Name
-	})
-	return out
+	return min(s.Bytes, sectionBytesMax)
 }
 
 // briefSections renders every section view in order. Views run concurrently
 // so the slowest one, not their sum, bounds the wait.
 func briefSections(home string, st *state) string {
-	views := sectionViews(st)
-	if len(views) == 0 {
-		return ""
-	}
+	views := filter(st.list(kindView), func(c *capability) bool { return c.Decl.Brief != nil && c.Receipt != nil })
+	slices.SortStableFunc(views, func(a, b *capability) int {
+		return cmp.Or(cmp.Compare(a.Decl.Brief.Order, b.Decl.Brief.Order), cmp.Compare(a.Name, b.Name))
+	})
 	pages := make([]string, len(views))
-	done := make(chan struct{}, len(views))
+	var running sync.WaitGroup
 	for i, c := range views {
-		go func() {
-			defer func() { done <- struct{}{} }()
-			pages[i] = section(home, st, c)
-		}()
+		running.Go(func() { pages[i] = section(home, st, c) })
 	}
-	for range views {
-		<-done
-	}
+	running.Wait()
 	return strings.Join(pages, "")
 }
 
@@ -77,15 +55,14 @@ func section(home string, st *state, c *capability) string {
 	head := fmt.Sprintf("\n## %s — `self view %s`\n\n", c.Name, c.Name)
 	ctx, cancel := context.WithTimeout(context.Background(), sectionTimeout)
 	defer cancel()
-	out, err := executeView(ctx, home, st, c.Name, nil, io.Discard, 100*time.Millisecond)
-	if ctx.Err() != nil {
-		return head + fmt.Sprintf("(unavailable: no answer within %s)\n", sectionTimeout)
-	}
-	if err != nil {
-		return head + fmt.Sprintf("(unavailable: %s)\n", oneLine(err.Error()))
-	}
+	out, err := runView(ctx, home, st, c.Name, nil, io.Discard)
 	body := strings.TrimRight(string(out), "\n")
-	if strings.TrimSpace(body) == "" {
+	switch {
+	case ctx.Err() != nil:
+		return head + fmt.Sprintf("(unavailable: no answer within %s)\n", sectionTimeout)
+	case err != nil:
+		return head + fmt.Sprintf("(unavailable: %s)\n", oneLine(err.Error()))
+	case strings.TrimSpace(body) == "":
 		return ""
 	}
 	return head + clipLines(body, c.Decl.Brief.budget(), c.Name) + "\n"
@@ -97,13 +74,9 @@ func clipLines(s string, n int, name string) string {
 		return s
 	}
 	more := fmt.Sprintf("… clipped at %d bytes; `self view %s` prints all of it", n, name)
-	keep := n - len(more) - 1
-	if keep < 0 {
-		keep = 0
+	keep := max(n-len(more)-1, 0)
+	if cut := strings.LastIndexByte(s[:keep], '\n'); cut >= 0 {
+		return s[:cut] + "\n" + more
 	}
-	cut := strings.LastIndexByte(s[:keep], '\n')
-	if cut < 0 {
-		return trunc(s, keep) + "\n" + more
-	}
-	return s[:cut] + "\n" + more
+	return trunc(s, keep) + "\n" + more
 }

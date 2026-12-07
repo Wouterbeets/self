@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,7 +95,7 @@ func TestIntentBriefIsBoundedAndOverflowDiscoverable(t *testing.T) {
 func TestIntentAccountsRequireLocalAdoption(t *testing.T) {
 	source, destination, account := home(t), t.TempDir(), t.TempDir()
 	heard(t, source, line(t, "intent.declared", intentItem{Name: "fit", Description: "Check fit."})+line(t, "intent.closed", intentClosure{Name: "fit", Outcome: "completed", Reason: "Source measurements fit."}))
-	if err := cmdGive(source, "intent.", account); err != nil {
+	if err := cmdGive(source, "intent.", account, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(account, "record.jsonl"))
@@ -106,7 +107,7 @@ func TestIntentAccountsRequireLocalAdoption(t *testing.T) {
 	}
 	fresh := t.TempDir()
 	var imported bytes.Buffer
-	if err := cmdLearn(fresh, account, &imported); err != nil {
+	if err := cmdLearn(fresh, account, os.Stdin, &imported, ""); err != nil {
 		t.Fatal(err)
 	}
 	if freshState := replayed(t, fresh); len(freshState.Intents) != 1 || freshState.intent("fit") != nil || !strings.HasPrefix(freshState.Intents[0].Name, "learn/") {
@@ -114,7 +115,7 @@ func TestIntentAccountsRequireLocalAdoption(t *testing.T) {
 	}
 	heard(t, destination, line(t, "intent.declared", intentItem{Name: "fit", Description: "Local measurements still needed."}))
 	var prompt bytes.Buffer
-	if err := cmdLearn(destination, account, &prompt); err != nil {
+	if err := cmdLearn(destination, account, os.Stdin, &prompt, ""); err != nil {
 		t.Fatal(err)
 	}
 	st := replayed(t, destination)
@@ -130,7 +131,7 @@ func TestIntentAccountsRequireLocalAdoption(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := len(replayed(t, destination).Events)
-		if err := cmdLearn(destination, account, &prompt); err == nil {
+		if err := cmdLearn(destination, account, os.Stdin, &prompt, ""); err == nil {
 			t.Fatal("raw work accepted")
 		}
 		if len(replayed(t, destination).Events) != before {
@@ -145,7 +146,7 @@ func TestLearningIntentSurvivesWithoutAccountDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := cmdLearn(h, account, &out); err != nil {
+	if err := cmdLearn(h, account, os.Stdin, &out, ""); err != nil {
 		t.Fatal(err)
 	}
 	st := replayed(t, h)

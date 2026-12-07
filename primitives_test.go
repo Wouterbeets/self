@@ -21,7 +21,7 @@ func TestConditionalHearConcurrentWriters(t *testing.T) {
 	results := make(chan error, 12)
 	for range 12 {
 		wg.Go(func() {
-			results <- cmdHear(h, []byte(`{"name":"resource.claimed","payload":{}}`), io.Discard, "empty")
+			results <- cmdHear(h, []byte(`{"name":"resource.claimed","payload":{}}`), io.Discard, &condition{head: "empty"})
 		})
 	}
 	wg.Wait()
@@ -38,10 +38,10 @@ func TestConditionalHearConcurrentWriters(t *testing.T) {
 		t.Fatalf("expected one committed claim, got %d", winners)
 	}
 	before := head(replayed(t, h).Events)
-	if err := cmdHear(h, []byte(`{"name":"resource.released","payload":{}}`), io.Discard, before); err != nil {
+	if err := cmdHear(h, []byte(`{"name":"resource.released","payload":{}}`), io.Discard, &condition{head: before}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cmdHear(h, []byte(`{"name":"view.declared","payload":{"name":"stale"}}`), io.Discard, before); err == nil {
+	if err := cmdHear(h, []byte(`{"name":"view.declared","payload":{"name":"stale"}}`), io.Discard, &condition{head: before}); err == nil {
 		t.Fatal("stale declaration committed")
 	}
 }
@@ -58,7 +58,7 @@ func TestLearnIdempotenceOriginAndGrouping(t *testing.T) {
 	var wg sync.WaitGroup
 	errors := make(chan error, 8)
 	for range 8 {
-		wg.Go(func() { errors <- cmdLearn(h, dir, io.Discard, "learn/samples") })
+		wg.Go(func() { errors <- cmdLearn(h, dir, os.Stdin, io.Discard, "learn/samples") })
 	}
 	wg.Wait()
 	close(errors)
@@ -74,7 +74,7 @@ func TestLearnIdempotenceOriginAndGrouping(t *testing.T) {
 	// A second delivery with reordered JSON retains the original observation.
 	e.Payload = json.RawMessage(`{"a":1,"large":9007199254740993}`)
 	write(e)
-	if err := cmdLearn(h, dir, io.Discard, "learn/samples"); err != nil {
+	if err := cmdLearn(h, dir, os.Stdin, io.Discard, "learn/samples"); err != nil {
 		t.Fatal(err)
 	}
 	if st = replayed(t, h); len(st.Events) != 5 || len(st.Intents) != 1 {
@@ -83,16 +83,16 @@ func TestLearnIdempotenceOriginAndGrouping(t *testing.T) {
 	// Identity reuse with different testimony refuses the entire delivery.
 	e.Payload = json.RawMessage(`{"large":9007199254740992,"a":1}`)
 	write(e)
-	if err := cmdLearn(h, dir, io.Discard); err == nil || len(replayed(t, h).Events) != 5 {
+	if err := cmdLearn(h, dir, os.Stdin, io.Discard, ""); err == nil || len(replayed(t, h).Events) != 5 {
 		t.Fatal("conflicting origin changed the log")
 	}
 	// Exporting and learning again keeps the original identity through another hop.
 	gift := filepath.Join(t.TempDir(), "gift")
-	if err := cmdGive(h, "sample.", gift); err != nil {
+	if err := cmdGive(h, "sample.", gift, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	other := home(t)
-	if err := cmdLearn(other, gift, io.Discard); err != nil {
+	if err := cmdLearn(other, gift, os.Stdin, io.Discard, ""); err != nil {
 		t.Fatal(err)
 	}
 	if replayed(t, other).Events[1].Origin != e.ID {
@@ -143,10 +143,10 @@ func TestAtomicCommandDecidesFromTheLogItCommits(t *testing.T) {
 		claims := make(chan error, n)
 		for range n {
 			wg.Go(func() {
-				_, err := runCommand(h, replayed(t, h), "claim", nil, doorCLI, "")
+				_, err := testRun(h, replayed(t, h), "claim", nil, doorCLI, "")
 				claims <- err
 			})
-			wg.Go(func() { runCommand(h, replayed(t, h), "count", nil, doorCLI, "") })
+			wg.Go(func() { testRun(h, replayed(t, h), "count", nil, doorCLI, "") })
 		}
 		wg.Wait()
 		close(claims)
@@ -203,7 +203,7 @@ func TestStdinCommandWithConsumesRerunsOnlyOnItsOwnEvents(t *testing.T) {
 		f, _ := os.Open(in)
 		old := os.Stdin
 		os.Stdin = f
-		evs, err := runCommand(h, replayed(t, h), "claim", nil, doorCLI, "")
+		evs, err := testRun(h, replayed(t, h), "claim", nil, doorCLI, "")
 		os.Stdin = old
 		f.Close()
 		attempts, _ := os.ReadFile(filepath.Join(h, "attempts"))

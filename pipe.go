@@ -28,7 +28,12 @@ func protocolLayer(name string) string {
 // errRefused marks a batch in which one or more authored scripts were refused.
 var errRefused = errors.New("authored script(s) refused")
 
+// errLogChanged reports a conditional batch whose expected head moved.
+var errLogChanged = errors.New("log changed")
+
 const defaultAsk = `No specific ask. Orient from this instance, explore its views, and act only if something warrants durable action. Silence is valid.`
+
+const lineLimit = 64 * 1024 * 1024
 
 func cmdOrient(home string, out io.Writer) error {
 	st, err := loadState(home)
@@ -55,34 +60,43 @@ func cmdSituate(home string, ask string, out io.Writer) error {
 	return err
 }
 
-func cmdHear(home string, input []byte, out io.Writer, after ...string) error {
-	evs, scripts, prose, err := wire(string(input))
+func cmdHear(home string, input []byte, out io.Writer, unchanged *condition) error {
+	b, err := wire(string(input))
 	if err != nil {
 		return err
 	}
-	if len(evs) == 0 && len(scripts) == 0 {
+	if len(b.events) == 0 && len(b.scripts) == 0 {
 		if hint := wireHint(input); hint != "" {
 			fmt.Fprintf(os.Stderr, "self: heard no events — %s\n", hint)
 		} else if strings.TrimSpace(string(input)) != "" {
-			fmt.Fprintf(os.Stderr, "self: heard no events — passed %d line(s) through and wrote nothing\n", len(prose))
+			fmt.Fprintf(os.Stderr, "self: heard no events — passed %d line(s) through and wrote nothing\n", len(b.prose))
 		}
 		_, err := out.Write(input)
 		return err
 	}
 	by := callerClaim()
-	for i := range evs {
-		evs[i].Via, evs[i].By = doorHear, by
+	for i := range b.events {
+		b.events[i].Via, b.events[i].By = doorHear, by
 	}
-	return ingest(home, evs, scripts, prose, by, out, after...)
+	return ingest(home, b, by, out, unchanged)
 }
 
 type authored struct {
-	Type   string `json:"type"`
+	Type   kind   `json:"type"`
 	Name   string `json:"name"`
 	Script string `json:"script"`
 }
 
-func wire(body string) (evs []Event, scripts []authored, prose []string, err error) {
+// batch is what one body of wire text holds. Prose is every line that is
+// neither an event nor a script: reported, never kept.
+type batch struct {
+	events  []Event
+	scripts []authored
+	prose   []string
+}
+
+func wire(body string) (batch, error) {
+	var b batch
 	sc := bufio.NewScanner(strings.NewReader(body))
 	sc.Buffer(make([]byte, 1024*1024), lineLimit)
 	for sc.Scan() {
@@ -91,22 +105,21 @@ func wire(body string) (evs []Event, scripts []authored, prose []string, err err
 			continue
 		}
 		probe, ok := eventLine(strings.TrimSpace(strings.Trim(line, "`")))
-		if !ok {
-			prose = append(prose, line)
-			continue
-		}
-		if probe.Name == "script.authored" {
+		switch {
+		case !ok:
+			b.prose = append(b.prose, line)
+		case probe.Name == evScriptAuthored:
 			var a authored
-			json.Unmarshal(probe.Payload, &a)
-			scripts = append(scripts, a)
-			continue
+			_ = json.Unmarshal(probe.Payload, &a) // a payload of the wrong shape is refused by name at install
+			b.scripts = append(b.scripts, a)
+		default:
+			b.events = append(b.events, newEvent(probe.Name, probe.Payload))
 		}
-		evs = append(evs, newEvent(probe.Name, probe.Payload))
 	}
 	if err := sc.Err(); err != nil {
-		return nil, nil, nil, fmt.Errorf("reading the wire: %w (nothing was heard — a line longer than %dMB cannot be one)", err, lineLimit/(1024*1024))
+		return batch{}, fmt.Errorf("reading the wire: %w (nothing was heard — a line longer than %dMB cannot be one)", err, lineLimit/(1024*1024))
 	}
-	return evs, scripts, prose, nil
+	return b, nil
 }
 
 func wireHint(input []byte) string {
@@ -138,136 +151,147 @@ func eventLine(line string) (wireLine, bool) {
 	return w, err == nil && validEventName(w.Name) && w.Payload != nil
 }
 
-const lineLimit = 64 * 1024 * 1024
-
-// errLogChanged reports a conditional batch whose expected head moved.
-var errLogChanged = errors.New("log changed")
+// condition makes a batch commit only if the log, or the part of it that
+// consumes names, still ends at head.
+type condition struct {
+	head     string
+	consumes []string
+}
 
 // ingest is the shared commit path for validated input. Entry points retain
 // their parsing policy and assign provenance before handing over the batch.
-// Reports are written after unlocking; callers may discard them without losing
-// declaration, installation, or retirement handling.
-func ingest(home string, evs []Event, scripts []authored, prose []string, by string, out io.Writer, after ...string) error {
-	if len(evs) == 0 && len(scripts) == 0 && len(prose) == 0 {
+// The report is written after unlocking: flock has no timeout, and a slow
+// stdout consumer would otherwise block every other writer.
+func ingest(home string, b batch, by string, out io.Writer, unchanged *condition) error {
+	if len(b.events) == 0 && len(b.scripts) == 0 && len(b.prose) == 0 {
 		return nil
 	}
 	key, err := ensureSecret(home)
 	if err != nil {
 		return err
 	}
-	// Buffer the report and write it after the lock: flock has no timeout, and
-	// a slow stdout consumer would otherwise block every other writer.
+	unlock, err := lockLog(home)
+	if err != nil {
+		return err
+	}
 	var report bytes.Buffer
-	err = func() error {
-		unlock, lerr := lockLog(home)
-		if lerr != nil {
-			return lerr
-		}
-		defer unlock()
-		if len(after) > 0 {
-			events, err := readEvents(home)
-			if err != nil {
-				return err
-			}
-			// after[0] is the expected head of the log, or of the events named next.
-			if have := head(consumed(events, after[1:])); have != after[0] {
-				return fmt.Errorf("%w: expected %s, have %s; reread before retrying", errLogChanged, after[0], have)
-			}
-		}
-		return ingestLocked(home, key, evs, scripts, prose, by, &report)
-	}()
+	err = ingestLocked(home, key, b, by, unchanged, &report)
+	unlock()
 	if _, werr := out.Write(report.Bytes()); werr != nil && err == nil {
 		return werr
 	}
 	return err
 }
 
-func ingestLocked(home string, key []byte, evs []Event, scripts []authored, prose []string, by string, out io.Writer) error {
-	if err := appendLocked(home, evs); err != nil {
-		return err
-	}
-
-	var st *state
-	var installed, refused, retired []string
-	needsState := len(scripts) > 0 || slices.ContainsFunc(evs, func(e Event) bool {
-		return e.Name == "command.declared" || e.Name == "view.declared" || e.Name == "capability.retired"
-	})
-	if needsState {
+func ingestLocked(home string, key []byte, b batch, by string, unchanged *condition, out io.Writer) error {
+	if unchanged != nil {
 		events, err := readEvents(home)
 		if err != nil {
 			return err
 		}
-		st = replay(events, key)
-		warnDroppedDeclarations(st, evs)
-
-		for _, a := range scripts {
-			r, installErr := install(st, a, by)
-			name, result := "script.installed", any(r)
-			if installErr != nil {
-				name = "script.rejected"
-				result = rejection{Type: a.Type, Name: a.Name, Reason: installErr.Error(), Excerpt: trunc(a.Script, excerptCap)}
-			}
-			payload, _ := json.Marshal(result)
-			e := newEvent(name, payload)
-			e.Via = doorKernel
-			batch := []Event{e}
-			if err := appendLocked(home, batch); err != nil {
-				return err
-			}
-			st.apply(batch)
-			if installErr != nil {
-				refused = append(refused, fmt.Sprintf("%s/%s: %s", a.Type, a.Name, installErr))
-				continue
-			}
-			c := st.cap(r.Type, r.Name)
-			if _, err := materialize(home, st, r.Type, r.Name); err != nil {
-				fmt.Fprintf(os.Stderr, "self: installed %s but could not write cap/: %s (a later run re-derives it)\n", c.key(), err)
-			}
-			installed = append(installed, c.key())
-		}
-
-		retired = applyRetirements(home, st, evs)
-	}
-
-	if len(evs) > 0 {
-		fmt.Fprintf(out, "heard %d event(s): seq %d-%d\n", len(evs), evs[0].Seq, evs[len(evs)-1].Seq)
-	}
-	for _, k := range installed {
-		fmt.Fprintf(out, "installed %s under a signed receipt\n", k)
-	}
-	for _, r := range refused {
-		fmt.Fprintf(out, "REFUSED %s\n", r)
-	}
-	for _, k := range retired {
-		fmt.Fprintf(out, "retired %s\n", k)
-	}
-	if len(prose) > 0 {
-		fmt.Fprintf(os.Stderr, "self: IGNORED %d line(s) — not events. First: %q\n",
-			len(prose), trunc(prose[0], 120))
-		for _, line := range prose {
-			fmt.Fprintf(os.Stderr, "self:   ignored | %s\n", trunc(line, 200))
-		}
-		fmt.Fprintf(os.Stderr, "self: a line is an event only with a dotted lowercase name AND a payload key (see self help)\n")
-	}
-	if st != nil {
-		if p := st.pending(); len(p) > 0 {
-			names := make([]string, 0, len(p))
-			for _, c := range p {
-				names = append(names, c.key())
-			}
-			fmt.Fprintf(out, "pending: %s\n", strings.Join(names, ", "))
+		if have := head(consumed(events, unchanged.consumes)); have != unchanged.head {
+			return fmt.Errorf("%w: expected %s, have %s; reread before retrying", errLogChanged, unchanged.head, have)
 		}
 	}
-	if len(refused) > 0 {
-		return fmt.Errorf("%d %w", len(refused), errRefused)
+	if err := appendLocked(home, b.events); err != nil {
+		return err
+	}
+	var o outcome
+	changesCapabilities := func(e Event) bool {
+		_, declares := declared(e)
+		return declares || e.Name == evCapabilityRetired
+	}
+	if len(b.scripts) > 0 || slices.ContainsFunc(b.events, changesCapabilities) {
+		var err error
+		if o, err = settle(home, key, b, by); err != nil {
+			return err
+		}
+	}
+	o.report(out, b)
+	if len(o.refused) > 0 {
+		return fmt.Errorf("%d %w", len(o.refused), errRefused)
 	}
 	return nil
 }
 
+// declared reports which kind of capability an event declares, if it is a
+// declaration at all.
+func declared(e Event) (kind, bool) {
+	typ, ok := strings.CutSuffix(e.Name, ".declared")
+	return kind(typ), ok && (kind(typ) == kindCommand || kind(typ) == kindView)
+}
+
+// outcome is what a batch did to the capabilities, for the report.
+type outcome struct {
+	installed, refused, retired, pending []string
+}
+
+// settle is the kernel's half of a batch: each authored script is installed
+// under a receipt or refused with a reason, and retired capabilities leave
+// cap/.
+func settle(home string, key []byte, b batch, by string) (outcome, error) {
+	var o outcome
+	events, err := readEvents(home)
+	if err != nil {
+		return o, err
+	}
+	st := replay(events, key)
+	warnDroppedDeclarations(st, b.events)
+	for _, a := range b.scripts {
+		r, refusal := install(st, a, by)
+		verdict := []Event{event(evScriptInstalled, r, doorKernel, "")}
+		if refusal != nil {
+			verdict[0] = event(evScriptRejected, rejection{Type: a.Type, Name: a.Name, Reason: refusal.Error(), Excerpt: trunc(a.Script, excerptCap)}, doorKernel, "")
+		}
+		if err := appendLocked(home, verdict); err != nil {
+			return o, err
+		}
+		st.apply(verdict)
+		if refusal != nil {
+			o.refused = append(o.refused, fmt.Sprintf("%s/%s: %s", a.Type, a.Name, refusal))
+			continue
+		}
+		if _, err := materialize(home, st, r.Type, r.Name); err != nil {
+			fmt.Fprintf(os.Stderr, "self: installed %s but could not write cap/: %s (a later run re-derives it)\n", r.ref().key(), err)
+		}
+		o.installed = append(o.installed, r.ref().key())
+	}
+	o.retired = applyRetirements(home, st, b.events)
+	for _, c := range st.pending() {
+		o.pending = append(o.pending, c.key())
+	}
+	return o, nil
+}
+
+func (o outcome) report(out io.Writer, b batch) {
+	if n := len(b.events); n > 0 {
+		fmt.Fprintf(out, "heard %d event(s): seq %d-%d\n", n, b.events[0].Seq, b.events[n-1].Seq)
+	}
+	for _, k := range o.installed {
+		fmt.Fprintf(out, "installed %s under a signed receipt\n", k)
+	}
+	for _, r := range o.refused {
+		fmt.Fprintf(out, "REFUSED %s\n", r)
+	}
+	for _, k := range o.retired {
+		fmt.Fprintf(out, "retired %s\n", k)
+	}
+	if len(b.prose) > 0 {
+		fmt.Fprintf(os.Stderr, "self: IGNORED %d line(s) — not events. First: %q\n", len(b.prose), trunc(b.prose[0], 120))
+		for _, line := range b.prose {
+			fmt.Fprintf(os.Stderr, "self:   ignored | %s\n", trunc(line, 200))
+		}
+		fmt.Fprintf(os.Stderr, "self: a line is an event only with a dotted lowercase name AND a payload key (see self help)\n")
+	}
+	if len(o.pending) > 0 {
+		fmt.Fprintf(out, "pending: %s\n", strings.Join(o.pending, ", "))
+	}
+}
+
 func warnDroppedDeclarations(st *state, evs []Event) {
 	for _, e := range evs {
-		typ, ok := strings.CutSuffix(e.Name, ".declared")
-		if !ok || (typ != kindCommand && typ != kindView) {
+		typ, ok := declared(e)
+		if !ok {
 			continue
 		}
 		var d decl
@@ -286,26 +310,24 @@ func warnDroppedDeclarations(st *state, evs []Event) {
 }
 
 func install(st *state, a authored, by string) (receipt, error) {
-	typ, name := strings.TrimSpace(a.Type), strings.TrimSpace(a.Name)
-	if typ == "" || name == "" {
+	r := ref{kind(strings.TrimSpace(string(a.Type))), strings.TrimSpace(a.Name)}
+	switch {
+	case r.Type == "" || r.Name == "":
 		return receipt{}, fmt.Errorf("script.authored needs both type and name")
-	}
-	if !validCapability(typ, name) {
-		return receipt{}, fmt.Errorf("script.authored for an unusable %s name %q (lowercase path segments; a trailing \"run\" segment is reserved)", typ, name)
-	}
-	if strings.TrimSpace(a.Script) == "" {
+	case !r.valid():
+		return receipt{}, fmt.Errorf("script.authored for an unusable %s name %q (lowercase path segments; a trailing \"run\" segment is reserved)", r.Type, r.Name)
+	case strings.TrimSpace(a.Script) == "":
 		return receipt{}, fmt.Errorf("script.authored carries no script")
-	}
-	if !strings.HasPrefix(a.Script, "#!") {
+	case !strings.HasPrefix(a.Script, "#!"):
 		return receipt{}, fmt.Errorf("script has no shebang: its first line must name an interpreter, like #!/bin/sh or #!/usr/bin/env python3")
 	}
-	c := st.cap(typ, name)
+	c := st.byRef[r]
 	if c == nil {
-		return receipt{}, fmt.Errorf("%s/%s is not declared in this log — declare it in the same body, before the script", typ, name)
+		return receipt{}, fmt.Errorf("%s is not declared in this log — declare it in the same body, before the script", r.key())
 	}
-	r := receipt{Type: typ, Name: name, Script: a.Script, Consumes: c.Decl.Consumes, By: by}
-	r.Sig = sign(st.Key, r)
-	return r, nil
+	signed := receipt{Type: r.Type, Name: r.Name, Script: a.Script, Consumes: c.Decl.Consumes, By: by}
+	signed.Sig = sign(st.Key, signed)
+	return signed, nil
 }
 
 // applyRetirements unlinks from replayed state, not from the tombstone alone:
@@ -313,20 +335,14 @@ func install(st *state, a authored, by string) (receipt, error) {
 func applyRetirements(home string, st *state, evs []Event) []string {
 	var out []string
 	for _, e := range evs {
-		if e.Name != "capability.retired" {
+		var r ref
+		if e.Name != evCapabilityRetired || json.Unmarshal(e.Payload, &r) != nil || !r.valid() || st.byRef[r] != nil {
 			continue
 		}
-		var t struct{ Type, Name string }
-		if json.Unmarshal(e.Payload, &t) != nil || !validCapability(t.Type, t.Name) {
-			continue
+		if err := os.Remove(scriptPath(home, r.Type, r.Name)); err != nil && !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "self: retired %s but could not remove its script: %s (self rehydrate retries cleanup)\n", r.key(), err)
 		}
-		if st.cap(t.Type, t.Name) != nil {
-			continue
-		}
-		if err := os.Remove(linkPath(home, t.Type, t.Name)); err != nil && !os.IsNotExist(err) {
-			fmt.Fprintf(os.Stderr, "self: retired %s/%s but could not remove its link: %s (self rehydrate retries cleanup)\n", t.Type, t.Name, err)
-		}
-		out = append(out, t.Type+"/"+t.Name)
+		out = append(out, r.key())
 	}
 	return out
 }

@@ -29,7 +29,7 @@ func TestIncrementalReplayMatchesColdReplay(t *testing.T) {
 	add("view.declared", doorHear, decl{Name: "notes", Consumes: []string{"*"}})
 	add("script.rejected", doorHear, rejection{Type: kindView, Name: "notes", Reason: "forged"})
 	add("script.installed", doorHear, r)
-	add("capability.retired", doorHear, map[string]string{"type": kindView, "name": "notes"})
+	add("capability.retired", doorHear, ref{kindView, "notes"})
 	add("view.declared", doorHear, decl{Name: "notes"})
 	add("script.installed", doorKernel, r)
 	add("script.rejected", doorKernel, rejection{Type: kindView, Name: "notes", Reason: "revision failed"})

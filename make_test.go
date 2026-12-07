@@ -169,13 +169,13 @@ func TestResidentCommandIsLeftToItsCaller(t *testing.T) {
 	}
 	before := len(replayed(t, h).Events)
 	err = dispatch(h, "run", []string{"ctrl"}, &bytes.Buffer{})
-	if err == nil || !strings.Contains(err.Error(), "resident (shm)") || !strings.Contains(err.Error(), linkPath(h, kindCommand, "ctrl")) {
+	if err == nil || !strings.Contains(err.Error(), "resident (shm)") || !strings.Contains(err.Error(), scriptPath(h, kindCommand, "ctrl")) {
 		t.Fatalf("self run should refuse a resident command and name its file: %v", err)
 	}
 	if len(replayed(t, h).Events) != before {
 		t.Fatal("a refused resident run wrote to the log")
 	}
-	if _, err := os.Stat(linkPath(h, kindCommand, "ctrl")); err != nil {
+	if _, err := os.Stat(scriptPath(h, kindCommand, "ctrl")); err != nil {
 		t.Fatalf("a resident command's file is not where its caller looks: %v", err)
 	}
 	heard(t, h, `{"name":"command.declared","payload":{"name":"odd","description":"x","resident":"bad proto"}}`)
