@@ -330,8 +330,8 @@ acts in the caller's world, so it keeps the caller's whole environment.
   stdin then being the caller's); `SELF_HOME` set; `SELF_CWD` the caller's
   working directory, for relative paths; cwd the instance. Each stdout line
   that is an event is appended; every other line is shown to whoever ran the
-  command, as it is printed. A JSON object with a `name` or a `payload` that
-  is not an event, or a line that opens with `{` and does not parse, fails the
+  command, as it is printed. A JSON object with a `payload` (or only a `name`)
+  that is not an event, or a line that opens with `{` and does not parse, fails the
   run, since it was meant as one; any other JSON is shown. Exit non-zero and nothing is
   appended.
 - **resident command**: a command declared with `"resident": "<protocol>"`

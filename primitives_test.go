@@ -272,3 +272,88 @@ func TestWatchSeesAFinalRecordWithoutItsNewline(t *testing.T) {
 		t.Fatalf("the watcher printed %d event(s), not both: %q", got, out.String())
 	}
 }
+
+// A reader holding a stale state snapshot must neither overwrite a newer
+// install on disk nor emit a false tamper warning; running reloads the new
+// version cleanly.
+func TestStaleReaderReloadsWithoutDowngradingOrCryingTamper(t *testing.T) {
+	h := home(t)
+	v1 := "#!/bin/sh\ncat >/dev/null\necho v1\n"
+	v2 := "#!/bin/sh\ncat >/dev/null\necho v2\n"
+	heard(t, h, line(t, "command.declared", decl{Name: "say"})+
+		line(t, "script.authored", authored{Type: kindCommand, Name: "say", Script: v1}))
+	stale := replayed(t, h)
+	heard(t, h, line(t, "script.authored", authored{Type: kindCommand, Name: "say", Script: v2}))
+
+	var shown, diag bytes.Buffer
+	oldErr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	_, runErr := runCommand(h, stale, invocation{name: "say", via: "cli:say", stderr: &diag, shown: &shown})
+	w.Close()
+	os.Stderr = oldErr
+	errOut, _ := io.ReadAll(r)
+	r.Close()
+
+	if runErr != nil {
+		t.Fatalf("runCommand with stale state failed: %v", runErr)
+	}
+	if strings.TrimSpace(shown.String()) != "v2" {
+		t.Fatalf("expected v2 output after reload, got %q", shown.String())
+	}
+	if strings.Contains(string(errOut), "did not match the log") {
+		t.Fatalf("false tamper warning on stale reader: %q", string(errOut))
+	}
+	onDisk, err := os.ReadFile(scriptPath(h, kindCommand, "say"))
+	if err != nil || string(onDisk) != v2 {
+		t.Fatalf("disk script was downgraded: err=%v got=%q", err, string(onDisk))
+	}
+}
+
+// A script on disk whose bytes still match the log but lost its execute bit is
+// healed automatically.
+func TestNonExecutableScriptIsHealed(t *testing.T) {
+	h := home(t)
+	heard(t, h, line(t, "command.declared", decl{Name: "hi"})+
+		line(t, "script.authored", authored{Type: kindCommand, Name: "hi", Script: "#!/bin/sh\ncat >/dev/null\necho ok\n"}))
+	p := scriptPath(h, kindCommand, "hi")
+	if err := os.Chmod(p, 0644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := dispatch(h, "run", []string{"hi"}, &out); err != nil {
+		t.Fatalf("dispatch run failed after chmod 0644: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "ok" {
+		t.Fatalf("unexpected output: %q", out.String())
+	}
+	info, err := os.Stat(p)
+	if err != nil || info.Mode().Perm()&0111 == 0 {
+		t.Fatalf("script execute bit was not restored: err=%v mode=%v", err, info.Mode())
+	}
+}
+
+// mend refuses to truncate a log to 0 if the file actually holds committed
+// newline-terminated lines.
+func TestMendRefusesToTruncateLogWithCommittedLines(t *testing.T) {
+	h := home(t)
+	heard(t, h, line(t, "sample.one", map[string]int{"n": 1}))
+	f, err := os.OpenFile(logPath(h), os.O_RDWR|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (tail{end: 0, size: info.Size(), torn: true}).mend(f); err == nil {
+		t.Fatal("mend truncated a log containing committed lines to 0")
+	}
+	if got := len(replayed(t, h).Events); got == 0 {
+		t.Fatal("committed events were lost")
+	}
+}

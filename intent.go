@@ -78,9 +78,17 @@ func (st *state) declareIntent(e Event) {
 	}
 }
 
+func (r resolution) valid() bool {
+	switch r {
+	case completed, dropped:
+		return true
+	}
+	return false
+}
+
 func (st *state) closeIntent(e Event) {
 	var c intentClosure
-	if json.Unmarshal(e.Payload, &c) != nil || strings.TrimSpace(c.Reason) == "" || (c.Outcome != completed && c.Outcome != dropped) {
+	if json.Unmarshal(e.Payload, &c) != nil || strings.TrimSpace(c.Reason) == "" || !c.Outcome.valid() {
 		return
 	}
 	if w := st.intent(c.Name); w != nil {

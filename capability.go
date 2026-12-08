@@ -30,17 +30,31 @@ const (
 
 // verb is the CLI word that reaches a capability of this kind.
 func (k kind) verb() string {
-	if k == kindView {
+	switch k {
+	case kindCommand:
+		return "run"
+	case kindView:
 		return "view"
 	}
 	return "run"
 }
 
 func (k kind) other() kind {
-	if k == kindView {
+	switch k {
+	case kindCommand:
+		return kindView
+	case kindView:
 		return kindCommand
 	}
 	return kindView
+}
+
+func (k kind) valid() bool {
+	switch k {
+	case kindCommand, kindView:
+		return true
+	}
+	return false
 }
 
 // ref names one capability.
@@ -52,7 +66,7 @@ type ref struct {
 func (r ref) key() string { return string(r.Type) + "/" + r.Name }
 
 func (r ref) valid() bool {
-	if (r.Type != kindCommand && r.Type != kindView) || r.Name == "" || len(r.Name) > 200 || strings.Contains(r.Name, `\`) {
+	if !r.Type.valid() || r.Name == "" || len(r.Name) > 200 || strings.Contains(r.Name, `\`) {
 		return false
 	}
 	// A leading dot also rules out "." and ".."; "run" is the script's own file.
@@ -252,9 +266,15 @@ func scriptPath(home string, typ kind, name string) string {
 	return filepath.Join(capDir(home), string(typ), name, "run")
 }
 
+var errStaleCap = errors.New("capability changed in the log")
+
 // materialize makes the installed script on disk the one the log holds, and
 // returns its path. A file that differs is replaced: the log is the authority.
 func materialize(home string, st *state, typ kind, name string) (string, error) {
+	return materializeScript(home, st, typ, name, false)
+}
+
+func materializeScript(home string, st *state, typ kind, name string, locked bool) (string, error) {
 	c := st.cap(typ, name)
 	switch {
 	case c == nil && st.cap(typ.other(), name) != nil:
@@ -270,26 +290,51 @@ func materialize(home string, st *state, typ kind, name string) (string, error) 
 	if c.onDisk(path) {
 		return path, nil
 	}
-	return path, c.write(path)
+	return path, c.restore(home, path, locked)
 }
 
 func (c *capability) write(path string) error {
 	return writeFileAtomic(path, []byte(c.Receipt.Script), 0755, os.Rename)
 }
 
-// onDisk reports whether the file at path is the installed script. A file
-// that is there and differs was edited by hand, and that is said. Nothing
-// there, or the link an earlier kernel left, is only a script not yet written.
+// onDisk reports whether path is an executable regular file holding the
+// installed script.
 func (c *capability) onDisk(path string) bool {
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
 		return false
 	}
 	have, err := os.ReadFile(path)
-	if err == nil && string(have) != c.Receipt.Script {
-		fmt.Fprintf(os.Stderr, "self: %s: the script on disk did not match the log — restored from the receipt at seq %d\n", c.key(), c.RcptSeq)
-	}
 	return err == nil && string(have) == c.Receipt.Script
+}
+
+// restore writes the installed script to path. When the caller does not hold
+// the log lock, it locks and checks that the log has not moved to a newer
+// receipt, so a stale reader never overwrites a newer install or cries tamper.
+func (c *capability) restore(home, path string, locked bool) error {
+	if !locked {
+		unlock, err := lockLog(home)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if c.onDisk(path) {
+			return nil
+		}
+		live, err := loadState(home)
+		if err != nil {
+			return err
+		}
+		if cur := live.cap(c.Type, c.Name); cur == nil || cur.Receipt == nil || cur.RcptSeq != c.RcptSeq {
+			return errStaleCap
+		}
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		if have, err := os.ReadFile(path); err == nil && string(have) != c.Receipt.Script {
+			fmt.Fprintf(os.Stderr, "self: %s: the script on disk did not match the log — restored from the receipt at seq %d\n", c.key(), c.RcptSeq)
+		}
+	}
+	return c.write(path)
 }
 
 // rehydrate makes cap/ match the log exactly: every installed script written,
@@ -314,7 +359,7 @@ func rehydrate(home string) error {
 		for path := scriptPath(home, c.Type, c.Name); path != capDir(home); path = filepath.Dir(path) {
 			keep[path] = true
 		}
-		if _, err := materialize(home, st, c.Type, c.Name); err != nil {
+		if _, err := materializeScript(home, st, c.Type, c.Name, true); err != nil {
 			failures = errors.Join(failures, fmt.Errorf("%s: %w", c.key(), err))
 			continue
 		}
@@ -414,7 +459,7 @@ func runCommand(home string, st *state, inv invocation) ([]Event, error) {
 	}
 	for attempt := 1; ; attempt++ {
 		out, err := runCommandOnce(home, st, inv, input)
-		if !errors.Is(err, errLogChanged) || attempt == atomicAttempts {
+		if (!errors.Is(err, errLogChanged) && !errors.Is(err, errStaleCap)) || attempt == atomicAttempts {
 			return out, err
 		}
 		if st, err = loadState(home); err != nil {
@@ -435,22 +480,18 @@ func runCommandOnce(home string, st *state, inv invocation, input []byte) ([]Eve
 	events := consumed(st.Events, c.Receipt.Consumes)
 	cmd := exec.Command(bin, inv.args...)
 	cmd.Env, cmd.Dir, cmd.Stderr = commandEnv(home), home, inv.stderr
-	var log io.WriteCloser
-	if c.Decl.Stdin {
-		r, w, err := os.Pipe()
-		if err != nil {
-			return nil, err
-		}
-		defer r.Close()
-		cmd.Stdin, cmd.ExtraFiles, log = bytes.NewReader(input), []*os.File{r}, w
-	} else if log, err = cmd.StdinPipe(); err != nil {
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
+	log, cleanup, err := openCommandLog(cmd, c.Decl.Stdin, input)
 	if err != nil {
 		return nil, err
 	}
+	defer cleanup()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = log.Close()
+		return nil, err
+	}
 	if err := cmd.Start(); err != nil {
+		_ = log.Close()
 		return nil, err
 	}
 	feed(log, events)
@@ -470,6 +511,21 @@ func runCommandOnce(home string, st *state, inv invocation, input []byte) ([]Eve
 		return nil, err
 	}
 	return out, nil
+}
+
+// openCommandLog wires the command's event stream (stdin, or fd 3 when the
+// command reads the caller's stdin) and returns the write end plus a cleanup.
+func openCommandLog(cmd *exec.Cmd, keepStdin bool, input []byte) (io.WriteCloser, func(), error) {
+	if !keepStdin {
+		w, err := cmd.StdinPipe()
+		return w, func() {}, err
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd.Stdin, cmd.ExtraFiles = bytes.NewReader(input), []*os.File{r}
+	return w, func() { r.Close() }, nil
 }
 
 // unchanged is the condition an atomic command's batch commits under: that
@@ -508,6 +564,18 @@ func emitted(stdout io.Reader, inv invocation) ([]Event, string, error) {
 // directory and no path to the instance. The built-in log view answers when no
 // view named log is declared.
 func runView(ctx context.Context, home string, st *state, name string, args []string, diag io.Writer) ([]byte, error) {
+	for attempt := 1; ; attempt++ {
+		out, err := runViewOnce(ctx, home, st, name, args, diag)
+		if !errors.Is(err, errStaleCap) || attempt == atomicAttempts {
+			return out, err
+		}
+		if st, err = loadState(home); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func runViewOnce(ctx context.Context, home string, st *state, name string, args []string, diag io.Writer) ([]byte, error) {
 	if name == "log" && st.cap(kindView, "log") == nil {
 		return builtinLogView(st, args)
 	}
@@ -565,14 +633,21 @@ func builtinLogView(st *state, args []string) ([]byte, error) {
 }
 
 func nearEvent(line string) bool {
-	var fields map[string]json.RawMessage
 	if !strings.HasPrefix(line, "{") {
 		return false
 	}
+	var fields map[string]json.RawMessage
 	if json.Unmarshal([]byte(line), &fields) != nil {
 		return true
 	}
-	_, name := fields["name"]
-	_, payload := fields["payload"]
-	return name || payload
+	hasName, hasPayload := false, false
+	for k := range fields {
+		switch strings.ToLower(k) {
+		case "name":
+			hasName = true
+		case "payload":
+			hasPayload = true
+		}
+	}
+	return hasPayload || (hasName && len(fields) == 1)
 }

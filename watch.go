@@ -66,27 +66,25 @@ func (w *watcher) lost() error {
 // is the same file, only longer, is read from where the last poll stopped;
 // any other is read whole and must still hold the cursor.
 func (w *watcher) poll() ([]Event, error) {
-	info, err := os.Stat(logPath(w.home))
-	if os.IsNotExist(err) {
-		return nil, w.gone()
-	}
-	if err != nil {
+	f, info, err := w.open()
+	if f == nil || err != nil {
 		return nil, err
 	}
+	defer f.Close()
 	resumed := w.file != nil && os.SameFile(info, w.file) && info.Size() >= w.offset
+	if resumed && info.Size() == w.offset {
+		return nil, nil
+	}
 	if !resumed {
 		w.offset = 0
 	}
-	events, read, err := readLines(logPath(w.home), w.offset)
+	events, read, err := readLines(f, w.offset)
 	if err != nil {
 		return nil, err
 	}
-	if !resumed && w.after != noHead {
-		at := slices.IndexFunc(events, func(e Event) bool { return e.ID == w.after })
-		if at < 0 {
-			return nil, w.lost()
-		}
-		events = events[at+1:]
+	events, err = w.afterCursor(events, resumed)
+	if err != nil {
+		return nil, err
 	}
 	w.file, w.offset = info, w.offset+read
 	if len(events) > 0 {
@@ -95,15 +93,37 @@ func (w *watcher) poll() ([]Event, error) {
 	return events, nil
 }
 
+func (w *watcher) open() (*os.File, os.FileInfo, error) {
+	f, err := os.Open(logPath(w.home))
+	if os.IsNotExist(err) {
+		return nil, nil, w.gone()
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+func (w *watcher) afterCursor(events []Event, resumed bool) ([]Event, error) {
+	if resumed || w.after == noHead {
+		return events, nil
+	}
+	at := slices.IndexFunc(events, func(e Event) bool { return e.ID == w.after })
+	if at < 0 {
+		return nil, w.lost()
+	}
+	return events[at+1:], nil
+}
+
 // readLines parses the log from offset on and says how many bytes it read as
 // events. A last line still being written is left for the next read; one that
 // lacks only its newline is a record, as it is to every other reader.
-func readLines(path string, offset int64) ([]Event, int64, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer f.Close()
+func readLines(f *os.File, offset int64) ([]Event, int64, error) {
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return nil, 0, err
 	}

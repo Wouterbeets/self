@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -209,6 +210,18 @@ func (t tail) mend(f *os.File) (int64, error) {
 	case !t.torn:
 		_, err := f.Write([]byte{'\n'})
 		return t.size + 1, err
+	}
+	if t.end == 0 {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return 0, err
+		}
+		all, err := io.ReadAll(f)
+		if err != nil {
+			return 0, err
+		}
+		if bytes.IndexByte(all, '\n') >= 0 {
+			return 0, fmt.Errorf("refusing to truncate events.jsonl to 0: file contains committed lines")
+		}
 	}
 	fmt.Fprintf(os.Stderr, "self: dropping %d incomplete byte(s) from the end of events.jsonl — they parse as no event, so they were never a record\n", t.size-t.end)
 	return t.end, f.Truncate(t.end)

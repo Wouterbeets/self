@@ -131,8 +131,13 @@ func TestRunShowsJSONThatIsNotAnEvent(t *testing.T) {
 		shown         bool
 	}{
 		{"plain object", `{"step":2,"reflex":"walk"}`, true},
+		{"object with name and other keys", `{"name":"Alice","age":30}`, true},
+		{"object with dotted filename and other keys", `{"name":"main.go","size":42}`, true},
+		{"reflex proposal with name", `{"name":"walk","want":0.8}`, true},
 		{"name without payload", `{"name":"note.added"}`, false},
+		{"Name without payload (case-insensitive)", `{"Name":"note.added"}`, false},
 		{"payload without name", `{"payload":{}}`, false},
+		{"bad name with payload", `{"name":"BAD","payload":{}}`, false},
 		{"cut short", `{"step":2`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
