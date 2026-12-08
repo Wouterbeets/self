@@ -125,6 +125,36 @@ func TestRunStampsTheCommandInVia(t *testing.T) {
 	}
 }
 
+func TestRunShowsJSONThatIsNotAnEvent(t *testing.T) {
+	for _, tc := range []struct {
+		name, printed string
+		shown         bool
+	}{
+		{"plain object", `{"step":2,"reflex":"walk"}`, true},
+		{"name without payload", `{"name":"note.added"}`, false},
+		{"payload without name", `{"payload":{}}`, false},
+		{"cut short", `{"step":2`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := home(t)
+			heard(t, h, line(t, "command.declared", decl{Name: "show"})+
+				line(t, "script.authored", authored{Type: kindCommand, Name: "show", Script: "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '" + tc.printed + "'\n"}))
+			before := len(replayed(t, h).Events)
+			var out bytes.Buffer
+			err := dispatch(h, "run", []string{"show"}, &out)
+			if (err == nil) != tc.shown {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			if tc.shown && !strings.Contains(out.String(), tc.printed) {
+				t.Fatalf("the line was not shown: %q", out.String())
+			}
+			if len(replayed(t, h).Events) != before {
+				t.Fatal("a line that is not an event was appended")
+			}
+		})
+	}
+}
+
 type closedOutput struct{}
 
 func (closedOutput) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }

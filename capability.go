@@ -464,7 +464,7 @@ func runCommandOnce(home string, st *state, inv invocation, input []byte) ([]Eve
 		return nil, fmt.Errorf("command %q exited: %w (nothing appended)", inv.name, err)
 	}
 	if malformed != "" {
-		return nil, fmt.Errorf("command %q printed a line that looks like an event and is not one (it needs a lowercase dotted name and a payload): %s (nothing appended)", inv.name, trunc(malformed, 120))
+		return nil, fmt.Errorf("command %q printed a line with a name or a payload that is not an event (it needs both: a lowercase dotted name and a payload): %s (nothing appended)", inv.name, trunc(malformed, 120))
 	}
 	if err := ingest(home, batch{events: out}, inv.by, io.Discard, c.unchanged(events)); err != nil {
 		return nil, err
@@ -495,7 +495,7 @@ func emitted(stdout io.Reader, inv invocation) ([]Event, string, error) {
 			e := newEvent(p.Name, p.Payload)
 			e.Via, e.By = inv.via, inv.by
 			out = append(out, e)
-		case strings.HasPrefix(line, "{"):
+		case nearEvent(line):
 			malformed = line
 		default:
 			fmt.Fprintln(inv.shown, sc.Text())
@@ -562,4 +562,17 @@ func builtinLogView(st *state, args []string) ([]byte, error) {
 			trunc(compact(e.Payload), 200))
 	}
 	return []byte(b.String()), nil
+}
+
+func nearEvent(line string) bool {
+	var fields map[string]json.RawMessage
+	if !strings.HasPrefix(line, "{") {
+		return false
+	}
+	if json.Unmarshal([]byte(line), &fields) != nil {
+		return true
+	}
+	_, name := fields["name"]
+	_, payload := fields["payload"]
+	return name || payload
 }
