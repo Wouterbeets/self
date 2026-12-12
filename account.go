@@ -372,13 +372,16 @@ func (st *state) selected(sel selector) ([]Event, manifest, error) {
 	return events, m, nil
 }
 
-// concerns reports whether e declares r, or is a receipt this instance signed
-// for it.
+// concerns reports whether e declares or retires r, or is a receipt this
+// instance signed for it.
 func (st *state) concerns(e Event, r ref) bool {
 	switch e.Name {
 	case string(r.Type) + ".declared":
 		var d decl
 		return json.Unmarshal(e.Payload, &d) == nil && d.Name == r.Name
+	case evCapabilityRetired:
+		var retired ref
+		return json.Unmarshal(e.Payload, &retired) == nil && retired == r
 	case evScriptInstalled:
 		signed, ok := verifyReceipt(st.Key, e.Payload)
 		return ok && signed.ref() == r

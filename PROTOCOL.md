@@ -418,7 +418,7 @@ account/
 
 `self give <selector> <dir>` writes one. Selector: an event-name prefix
 (`note.`) for knowledge, or `command/<name>` / `view/<name>` for a capability's
-declarations and receipts, renamed to `lineage.*`.
+declarations, receipts and retirements, renamed to `lineage.*`.
 
 `self learn <dir>` deposits an account and declares a local intent to learn it:
 `intent.declared` first, new observations next, `lesson.learned` last. The receipt

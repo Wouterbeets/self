@@ -1232,6 +1232,21 @@ func TestCapabilityTravelsAsInertLineage(t *testing.T) {
 	}
 }
 
+func TestAGivenCapabilityCarriesItsRetirement(t *testing.T) {
+	giver := home(t)
+	growJournal(t, giver)
+	heard(t, giver, line(t, "capability.retired", map[string]string{"type": "command", "name": "entry"}))
+	heard(t, giver, line(t, "capability.retired", map[string]string{"type": "view", "name": "entry"}))
+	dir := filepath.Join(t.TempDir(), "cap-account")
+	if err := cmdGive(giver, "command/entry", dir, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, "record.jsonl"))
+	if !strings.Contains(string(raw), "lineage.script.installed") || strings.Count(string(raw), "lineage.capability.retired") != 1 {
+		t.Fatalf("the account should carry the receipt and the command's one retirement:\n%s", trunc(string(raw), 600))
+	}
+}
+
 // Curation is editing a directory, and it shows in both logs forever.
 func TestInterventionIsVisible(t *testing.T) {
 	giver := home(t)
