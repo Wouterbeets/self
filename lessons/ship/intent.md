@@ -43,3 +43,17 @@ the change now needs them.
   race on every hold.
 - Each change says in one line who it waits on and what happens next. The
   list leads with the ones waiting on you.
+- A reviewer's comment is not automatically a reason to hold the change. Each
+  comment is classified once: blocking, non-blocking and safe, or unclear.
+  Rules decide what is blocking: a review that requests changes, words that
+  say so, or anything touching security, money, stored data, a contract, or
+  what a user sees. Rules can only nominate a comment as non-blocking (the
+  reviewer called it minor, a nit, optional, or approved the change); something
+  that reads the comment must confirm it is safe before it is treated as
+  non-blocking. Unclear counts as blocking. A reviewer labelling a real bug
+  "minor" is common, so a label alone is never enough.
+- A non-blocking comment is answered on its thread with where it went, the
+  thread is resolved, and it joins one follow-up per change. The change
+  itself goes on under the same merge rules as before; nothing new merges it.
+  Once it has merged, one follow-up change collects all of its non-blocking
+  comments.
