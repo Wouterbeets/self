@@ -924,6 +924,34 @@ func TestRetireThenRedeclareInOneBody(t *testing.T) {
 	}
 }
 
+func TestABodyThatRetiresWhatItAuthorsRefusesNothing(t *testing.T) {
+	h := home(t)
+	ensureSecret(h)
+	script := func(v string) string {
+		return line(t, "script.authored", authored{Type: "command", Name: "go", Script: "#!/bin/sh\necho " + v + "\n"})
+	}
+	retire := line(t, "capability.retired", map[string]string{"type": "command", "name": "go"})
+	declare := line(t, "command.declared", decl{Name: "go", Description: "g"})
+	for _, body := range []string{declare + script("v1") + retire, declare + script("v1"), script("v2") + retire} {
+		var out bytes.Buffer
+		if err := cmdHear(h, []byte(body), &out, nil); err != nil {
+			t.Fatalf("hear %q: %v\n%s", trunc(body, 60), err, out.String())
+		}
+	}
+	events, _ := readEvents(h)
+	for _, e := range events {
+		if e.Name == evScriptRejected {
+			t.Fatalf("a script for a capability its own body retires was refused: %s", e.Payload)
+		}
+	}
+	if replayed(t, h).cap(kindCommand, "go") != nil {
+		t.Fatal("the retired capability is still live")
+	}
+	if err := cmdHear(h, []byte(script("v3")), io.Discard, nil); err == nil {
+		t.Fatal("a script for a capability retired in an earlier body was installed")
+	}
+}
+
 // script.authored is a wire message. No channel may land it in the log — including
 // a command capability that emits one, which would leave a lie there.
 func TestScriptAuthoredNeverLandsInTheLog(t *testing.T) {

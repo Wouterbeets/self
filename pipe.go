@@ -246,8 +246,12 @@ func settle(home string, key []byte, b batch, by string) (outcome, error) {
 		return o, err
 	}
 	st := replay(events, key)
-	warnDroppedDeclarations(st, b.events)
+	retired := retiredIn(b.events)
+	warnDroppedDeclarations(st, b.events, retired)
 	for _, a := range b.scripts {
+		if r := (ref{kind(strings.TrimSpace(string(a.Type))), strings.TrimSpace(a.Name)}); retired[r] && st.byRef[r] == nil {
+			continue
+		}
 		r, refusal := install(st, a, by)
 		verdict := []Event{event(evScriptInstalled, r, doorKernel, "")}
 		if refusal != nil {
@@ -298,14 +302,25 @@ func (o outcome) report(out io.Writer, b batch) {
 	}
 }
 
-func warnDroppedDeclarations(st *state, evs []Event) {
+func retiredIn(evs []Event) map[ref]bool {
+	out := map[ref]bool{}
+	for _, e := range evs {
+		var r ref
+		if e.Name == evCapabilityRetired && json.Unmarshal(e.Payload, &r) == nil {
+			out[r] = true
+		}
+	}
+	return out
+}
+
+func warnDroppedDeclarations(st *state, evs []Event, retired map[ref]bool) {
 	for _, e := range evs {
 		typ, ok := declared(e)
 		if !ok {
 			continue
 		}
 		var d decl
-		if json.Unmarshal(e.Payload, &d) == nil && st.cap(typ, d.Name) != nil {
+		if json.Unmarshal(e.Payload, &d) == nil && (st.cap(typ, d.Name) != nil || retired[ref{typ, d.Name}]) {
 			continue
 		}
 		switch {
